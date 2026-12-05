@@ -3,6 +3,34 @@
 All notable changes to TwinForge are listed here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the version numbers follow [Semantic Versioning](https://semver.org/).
 
+## [1.2.0] - 2026-12-05
+
+### Added
+
+- **Similar videos**, a new finder. It finds the same video at another resolution, quality or format, a copy with black bars added or removed, a mirrored copy, and a copy with a few seconds trimmed off.
+  - Up to 48 frames per video are read and compared at the moments that should show the same picture. Black, white and one-colour frames are left out.
+  - Frames are read with the video codecs that come with Windows: MP4, MOV, M4V, WMV, AVI, MKV, 3GP and MPEG-TS, wherever Windows has the codec. Nothing extra is downloaded.
+  - **Also cuts:** with *Lengths may differ → Also cuts*, a shorter part taken from a longer video is found too, even in long videos. The list shows where the part starts. This works on the picture alone, so it needs no sound.
+  - The list shows resolution, length, codec, frames per second and bitrate. There is a preview frame, and the compare panel and the large compare window say how two videos differ, for example "Lower resolution (1280 x 720 instead of 1920 x 1080)".
+  - Videos that were read once are remembered, so a second scan only reads new or changed videos.
+- **FFmpeg, if you have it.** Video types Windows cannot open (WebM, FLV, old DivX, ...) can be read by an `ffmpeg.exe` that is already on the PC, either one on the PATH or one chosen in *Settings → Videos*. TwinForge does not ship or download FFmpeg, and works without it.
+- **New keep-rules:** *Keep the best picture quality* (resolution, then bitrate, then frame rate) and *Keep the longest* (the shorter cuts get selected).
+- **Command line:**
+  - `--finder videos`
+  - `--lengths <percent>|any`
+  - `--no-mirror`
+  - `--ffmpeg <file>|off`
+  - `--keep best-video` and `--keep longest`
+  - `--similarity` now also applies to videos.
+
+### Changed
+
+- The "Enlarge" compare window and the group notes speak of videos or pictures, depending on what is compared.
+
+### Fixed
+
+- *Settings → Clear cache* removed only the cache of exact duplicates. The remembered picture fingerprints stayed on disk, and the size shown did not count them. It now clears and counts all caches.
+
 ## [1.1.0] - 2026-11-24
 
 ### Added
@@ -39,5 +67,6 @@ First release.
 - Side-by-side picture compare, fingerprint cache for fast rescans, history, export to CSV, HTML and JSON, command line scan, demo mode, dark and light themes.
 - Setup program and portable ZIP.
 
+[1.2.0]: https://github.com/zheerkhalid/twinforge/releases/tag/v1.2.0
 [1.1.0]: https://github.com/zheerkhalid/twinforge/releases/tag/v1.1.0
 [1.0.0]: https://github.com/zheerkhalid/twinforge/releases/tag/v1.0.0

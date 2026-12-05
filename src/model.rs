@@ -13,6 +13,7 @@ use std::time::Instant;
 pub enum Finder {
     Duplicates,
     SimilarImages,
+    SimilarVideos,
     SimilarMusic,
     SameName,
     EmptyFiles,
@@ -23,9 +24,10 @@ pub enum Finder {
 }
 
 impl Finder {
-    pub const ALL: [Finder; 9] = [
+    pub const ALL: [Finder; 10] = [
         Finder::Duplicates,
         Finder::SimilarImages,
+        Finder::SimilarVideos,
         Finder::SimilarMusic,
         Finder::SameName,
         Finder::EmptyFiles,
@@ -39,6 +41,7 @@ impl Finder {
         match self {
             Finder::Duplicates => "Duplicate files",
             Finder::SimilarImages => "Similar pictures",
+            Finder::SimilarVideos => "Similar videos",
             Finder::SimilarMusic => "Similar music",
             Finder::SameName => "Same name",
             Finder::EmptyFiles => "Empty files",
@@ -57,6 +60,9 @@ impl Finder {
             }
             Finder::SimilarImages => {
                 "Pictures that look alike: resized, recompressed, rotated or lightly edited copies."
+            }
+            Finder::SimilarVideos => {
+                "Videos that look alike: the same clip at another size, quality or format, mirrored, or cut shorter."
             }
             Finder::SimilarMusic => {
                 "Tracks with matching artist, title, album and length, even when the files differ."
@@ -79,6 +85,7 @@ impl Finder {
         match self {
             Finder::Duplicates => "duplicates",
             Finder::SimilarImages => "pictures",
+            Finder::SimilarVideos => "videos",
             Finder::SimilarMusic => "music",
             Finder::SameName => "names",
             Finder::EmptyFiles => "empty-files",
@@ -99,7 +106,11 @@ impl Finder {
     pub fn is_grouped(self) -> bool {
         matches!(
             self,
-            Finder::Duplicates | Finder::SimilarImages | Finder::SimilarMusic | Finder::SameName
+            Finder::Duplicates
+                | Finder::SimilarImages
+                | Finder::SimilarVideos
+                | Finder::SimilarMusic
+                | Finder::SameName
         )
     }
 }
@@ -127,6 +138,25 @@ pub enum Detail {
         width: u32,
         height: u32,
         similarity: u8,
+    },
+    /// A video. `similarity` is 0..=100 compared with the group's leader.
+    Video {
+        width: u32,
+        height: u32,
+        /// Length in milliseconds.
+        duration_ms: u64,
+        /// Frames per second times 100 (2997 = 29.97), 0 = unknown.
+        fps_x100: u32,
+        /// Overall bitrate of the file (size / length), kilobits per second.
+        bitrate_kbps: u32,
+        /// Short codec name such as "H.264", empty when unknown.
+        codec: String,
+        similarity: u8,
+        /// Matches the leader only when one of the two is mirrored.
+        mirrored: bool,
+        /// This video is a shorter cut of the group's leader that starts this
+        /// many milliseconds into it (`None` = the whole video matches).
+        cut_at_ms: Option<u64>,
     },
     /// A music track. Empty text and zeros mean "not recorded in the file".
     Audio {
@@ -172,7 +202,9 @@ impl Item {
     /// Pixel count for pictures, 0 otherwise.
     pub fn pixels(&self) -> u64 {
         match self.detail {
-            Detail::Image { width, height, .. } => width as u64 * height as u64,
+            Detail::Image { width, height, .. } | Detail::Video { width, height, .. } => {
+                width as u64 * height as u64
+            }
             _ => 0,
         }
     }
@@ -443,6 +475,20 @@ pub struct ScanConfig {
     /// Also match copies that were rotated by 90/180/270 degrees or mirrored.
     pub match_rotated: bool,
 
+    // Similar videos
+    /// 60..=100: how alike two videos must look.
+    pub video_similarity: u8,
+    /// How much the lengths of two matching videos may differ, in percent of
+    /// the longer one. 100 also finds a short cut taken from a longer video.
+    pub video_length_tolerance: u8,
+    /// Also match a copy that was mirrored left to right.
+    pub video_mirrored: bool,
+    /// Let FFmpeg read the videos Windows cannot open (only when it is
+    /// already on this PC; TwinForge never downloads it).
+    pub use_ffmpeg: bool,
+    /// Where ffmpeg.exe is; `None` = look for it on the PATH.
+    pub ffmpeg_path: Option<PathBuf>,
+
     // Similar music
     pub music: MusicMatch,
 
@@ -477,6 +523,11 @@ impl Default for ScanConfig {
             similarity: 90,
             image_hash: ImageHash::Perceptual,
             match_rotated: true,
+            video_similarity: 90,
+            video_length_tolerance: 10,
+            video_mirrored: true,
+            use_ffmpeg: true,
+            ffmpeg_path: None,
             music: MusicMatch::default(),
             name_ignore_extension: false,
             big_count: 100,
@@ -778,6 +829,8 @@ mod tests {
         assert_eq!(r.wasted_bytes(), 60);
         assert_eq!(r.item_count(), 3);
         assert_eq!(Finder::from_key("pictures"), Some(Finder::SimilarImages));
+        assert_eq!(Finder::from_key("videos"), Some(Finder::SimilarVideos));
+        assert!(Finder::SimilarVideos.is_grouped());
         assert_eq!(Finder::from_key("nope"), None);
     }
 

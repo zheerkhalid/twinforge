@@ -476,6 +476,48 @@ impl App {
                     );
                     note(ui, "Finds resized, recompressed and lightly edited copies in JPEG, PNG, GIF, BMP, WebP and TIFF files, and in HEIC, AVIF and camera RAW files when Windows has the codec for them.");
                 }
+                Finder::SimilarVideos => {
+                    ui.horizontal(|ui| {
+                        ui.label("Similarity");
+                        ui.spacing_mut().slider_width = 150.0;
+                        ui.add(
+                            egui::Slider::new(&mut cfg.video_similarity, 60..=100)
+                                .suffix("%")
+                                .trailing_fill(true),
+                        );
+                        let word = match cfg.video_similarity {
+                            97..=100 => "near identical",
+                            88..=96 => "very similar",
+                            78..=87 => "similar",
+                            _ => "loosely similar",
+                        };
+                        ui.label(RichText::new(word).color(p.muted));
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Lengths may differ");
+                        let options = [2u8, 10, 25, 100];
+                        let current = options
+                            .iter()
+                            .position(|n| *n == cfg.video_length_tolerance)
+                            .unwrap_or(1);
+                        if let Some(i) =
+                            widgets::segmented(ui, &["2%", "10%", "25%", "Also cuts"], current)
+                        {
+                            cfg.video_length_tolerance = options[i];
+                        }
+                    });
+                    widgets::checkbox(ui, &mut cfg.video_mirrored, "Also match mirrored copies");
+                    note(ui, "Finds the same video at another resolution, quality or format, also with black bars added or removed. \"Also cuts\" finds a shorter part taken from a longer video; that needs more time. Reads MP4, MOV, WMV, AVI, MKV and other types with the video codecs of Windows.");
+                    if !crate::sys::is_demo()
+                        && cfg.use_ffmpeg
+                        && crate::ffmpeg::locate(cfg.ffmpeg_path.as_deref()).is_some()
+                    {
+                        note(
+                            ui,
+                            "FFmpeg was found on this PC and reads the types Windows cannot open.",
+                        );
+                    }
+                }
                 Finder::SimilarMusic => {
                     ui.label("These tags must agree");
                     ui.horizontal_wrapped(|ui| {

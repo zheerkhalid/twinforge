@@ -594,6 +594,310 @@ fn pictures() -> ScanResult {
 }
 
 // --------------------------------------------------------------------------------------
+// Similar videos
+// --------------------------------------------------------------------------------------
+
+/// `(scene, path, size, width, height, length ms, fps x 100, codec, similarity,
+/// mirrored, cut at ms, modified)`
+type VidRow = (
+    u32,
+    &'static str,
+    u64,
+    u32,
+    u32,
+    u64,
+    u32,
+    &'static str,
+    u8,
+    bool,
+    Option<u64>,
+    (i32, u32, u32, i64, i64),
+);
+
+const VIDS: &[&[VidRow]] = &[
+    &[
+        (
+            21,
+            "C:\\Users\\Alex\\Videos\\Iceland 2024\\DJI_0042.MP4",
+            1_610_612_736,
+            3840,
+            2160,
+            192_400,
+            2997,
+            "HEVC",
+            100,
+            false,
+            None,
+            (2024, 7, 2, 14, 21),
+        ),
+        (
+            21,
+            "C:\\Users\\Alex\\Downloads\\DJI_0042 (1).MP4",
+            1_610_612_736,
+            3840,
+            2160,
+            192_400,
+            2997,
+            "HEVC",
+            100,
+            false,
+            None,
+            (2024, 9, 18, 20, 3),
+        ),
+        (
+            21,
+            "C:\\Users\\Alex\\Videos\\Exports\\Iceland drone 1080p.mp4",
+            431_964_160,
+            1920,
+            1080,
+            192_400,
+            2997,
+            "H.264",
+            97,
+            false,
+            None,
+            (2024, 7, 9, 22, 40),
+        ),
+    ],
+    &[
+        (
+            24,
+            "C:\\Users\\Alex\\Videos\\Wedding\\ceremony.mp4",
+            3_328_180_224,
+            1920,
+            1080,
+            1_540_200,
+            2500,
+            "H.264",
+            100,
+            false,
+            None,
+            (2019, 6, 22, 16, 5),
+        ),
+        (
+            24,
+            "C:\\Users\\Alex\\Videos\\Old exports\\Wedding ceremony.wmv",
+            1_288_490_188,
+            1280,
+            720,
+            1_541_000,
+            2500,
+            "WMV",
+            92,
+            false,
+            None,
+            (2019, 8, 1, 10, 12),
+        ),
+    ],
+    &[
+        (
+            22,
+            "C:\\Users\\Alex\\Videos\\Captures\\Budget walkthrough.mp4",
+            1_181_116_006,
+            2560,
+            1440,
+            750_300,
+            6000,
+            "H.264",
+            100,
+            false,
+            None,
+            (2025, 3, 4, 11, 30),
+        ),
+        (
+            22,
+            "C:\\Users\\Alex\\Videos\\Captures\\Budget walkthrough (edited).mp4",
+            1_043_333_120,
+            2560,
+            1440,
+            662_100,
+            6000,
+            "H.264",
+            96,
+            false,
+            Some(41_000),
+            (2025, 3, 4, 15, 2),
+        ),
+    ],
+    &[
+        (
+            23,
+            "D:\\Photos\\2023\\Birthday\\VID_20230612_181455.mp4",
+            102_760_448,
+            1920,
+            1080,
+            48_300,
+            3000,
+            "H.264",
+            100,
+            false,
+            None,
+            (2023, 6, 12, 18, 15),
+        ),
+        (
+            23,
+            "C:\\Users\\Alex\\Documents\\Birthday clip.mov",
+            23_068_672,
+            1280,
+            720,
+            21_000,
+            3000,
+            "H.264",
+            93,
+            false,
+            Some(12_000),
+            (2023, 6, 14, 9, 41),
+        ),
+        (
+            23,
+            "C:\\Users\\Alex\\Videos\\WhatsApp\\VID-20230612-WA0007.mp4",
+            10_276_044,
+            848,
+            480,
+            48_200,
+            3000,
+            "H.264",
+            94,
+            false,
+            None,
+            (2023, 6, 12, 19, 2),
+        ),
+    ],
+    &[
+        (
+            25,
+            "C:\\Users\\Alex\\Videos\\Concert\\encore.mkv",
+            734_003_200,
+            1920,
+            1080,
+            365_000,
+            2500,
+            "HEVC",
+            100,
+            false,
+            None,
+            (2022, 11, 5, 23, 50),
+        ),
+        (
+            25,
+            "C:\\Users\\Alex\\Videos\\Concert\\encore.avi",
+            219_152_384,
+            720,
+            404,
+            365_000,
+            2500,
+            "MPEG-4",
+            90,
+            false,
+            None,
+            (2022, 11, 7, 12, 1),
+        ),
+    ],
+    &[
+        (
+            26,
+            "D:\\Photos\\2022\\Alps\\IMG_2240.MOV",
+            68_157_440,
+            1920,
+            1080,
+            31_200,
+            2997,
+            "HEVC",
+            100,
+            false,
+            None,
+            (2022, 2, 19, 13, 4),
+        ),
+        (
+            226,
+            "C:\\Users\\Alex\\Videos\\Edits\\IMG_2240 mirrored.mp4",
+            40_894_464,
+            1920,
+            1080,
+            31_200,
+            2997,
+            "H.264",
+            95,
+            true,
+            None,
+            (2022, 2, 20, 21, 18),
+        ),
+    ],
+    &[
+        (
+            27,
+            "D:\\Photos\\2024\\Pets\\cat-jump.mp4",
+            31_457_280,
+            1080,
+            1920,
+            15_100,
+            3000,
+            "H.264",
+            100,
+            false,
+            None,
+            (2024, 5, 3, 17, 45),
+        ),
+        (
+            27,
+            "C:\\Users\\Alex\\Downloads\\cat-jump (2).mp4",
+            31_457_280,
+            1080,
+            1920,
+            15_100,
+            3000,
+            "H.264",
+            100,
+            false,
+            None,
+            (2024, 5, 4, 8, 2),
+        ),
+    ],
+];
+
+fn video_rows() -> impl Iterator<Item = &'static VidRow> {
+    VIDS.iter().flat_map(|g| g.iter())
+}
+
+fn videos() -> ScanResult {
+    let groups = VIDS
+        .iter()
+        .map(|rows| {
+            let items: Vec<Item> = rows
+                .iter()
+                .map(|r| {
+                    let (y, mo, d, hh, mi) = r.11;
+                    item(
+                        r.1,
+                        r.2,
+                        at(y, mo, d, hh, mi),
+                        Detail::Video {
+                            width: r.3,
+                            height: r.4,
+                            duration_ms: r.5,
+                            fps_x100: r.6,
+                            bitrate_kbps: crate::videos::bitrate_kbps(r.2, r.5),
+                            codec: r.7.to_string(),
+                            similarity: r.8,
+                            mirrored: r.9,
+                            cut_at_ms: r.10,
+                        },
+                    )
+                })
+                .collect();
+            let lowest = rows.iter().map(|r| r.8).min().unwrap_or(100);
+            let label = if lowest == 100 {
+                format!("{} videos, 100% alike", items.len())
+            } else {
+                format!("{} videos, {lowest}% to 100% alike", items.len())
+            };
+            Group::new(items, label)
+        })
+        .collect();
+    summary(Finder::SimilarVideos, groups, 1_284, 412 * GB, 248_000)
+}
+
+// --------------------------------------------------------------------------------------
 // Similar music
 // --------------------------------------------------------------------------------------
 
@@ -1345,6 +1649,7 @@ pub fn result(finder: Finder) -> ScanResult {
     match finder {
         Finder::Duplicates => duplicates(),
         Finder::SimilarImages => pictures(),
+        Finder::SimilarVideos => videos(),
         Finder::SimilarMusic => music(),
         Finder::SameName => same_name(),
         Finder::EmptyFiles => empty_files(),
@@ -1367,6 +1672,11 @@ fn scene_for(path: &Path) -> Option<(u32, f32, u32)> {
             if row.1 == text {
                 return Some((row.0, row.3 as f32 / row.4 as f32, n as u32));
             }
+        }
+    }
+    for (n, row) in video_rows().enumerate() {
+        if row.1 == text {
+            return Some((row.0, row.3 as f32 / row.4 as f32, n as u32 % 2));
         }
     }
     if !crate::images::is_picture(path) {
@@ -1459,7 +1769,9 @@ fn scene_pixel(scene: u32, u: f32, v: f32) -> [f32; 3] {
 pub fn thumbnail(path: &Path, max_side: u32) -> Option<Thumb> {
     let (scene, aspect, variant) = scene_for(path)?;
     let turned = (100..200).contains(&scene);
-    let scene = if turned { scene - 100 } else { scene };
+    // Scenes from 200 are shown mirrored (a mirrored video copy).
+    let mirrored = (200..300).contains(&scene);
+    let scene = scene % 100;
     let max_side = max_side.clamp(8, 1024);
     let (w, h) = if aspect >= 1.0 {
         (max_side, ((max_side as f32 / aspect).round() as u32).max(1))
@@ -1479,6 +1791,7 @@ pub fn thumbnail(path: &Path, max_side: u32) -> Option<Thumb> {
             let (u, v) = ((x as f32 + 0.5) / w as f32, (y as f32 + 0.5) / h as f32);
             // A picture that was turned on its side shows the scene rotated.
             let (u, v) = if turned { (v, 1.0 - u) } else { (u, v) };
+            let u = if mirrored { 1.0 - u } else { u };
             let c = scene_pixel(scene, u, v);
             let px = [
                 (c[0] * gain + tint).clamp(0.0, 1.0),
@@ -1500,6 +1813,7 @@ pub fn thumbnail(path: &Path, max_side: u32) -> Option<Thumb> {
         .flat_map(|g| g.iter())
         .find(|r| r.1 == text)
         .map(|r| (r.3, r.4))
+        .or_else(|| video_rows().find(|r| r.1 == text).map(|r| (r.3, r.4)))
         .unwrap_or((w * 8, h * 8));
     Some(Thumb {
         width: w,
@@ -1595,5 +1909,16 @@ mod tests {
         // Pictures outside the table still get a scene; other files do not.
         assert!(thumbnail(Path::new("D:\\Photos\\2023\\Lisbon\\IMG_4471 (1).jpg"), 64).is_some());
         assert!(thumbnail(Path::new("D:\\Music\\track.mp3"), 64).is_none());
+        // Invented videos get a frame; the mirrored copy shows it mirrored.
+        let v = thumbnail(Path::new("D:\\Photos\\2022\\Alps\\IMG_2240.MOV"), 64).unwrap();
+        assert_eq!((v.full_width, v.full_height), (1920, 1080));
+        let m = thumbnail(
+            Path::new("C:\\Users\\Alex\\Videos\\Edits\\IMG_2240 mirrored.mp4"),
+            64,
+        )
+        .unwrap();
+        let px = |t: &Thumb, x: u32, y: u32| t.rgba[((y * t.width + x) * 4) as usize];
+        // (Copies differ a little in brightness, as invented copies do.)
+        assert!(px(&v, 3, 20).abs_diff(px(&m, v.width - 4, 20)) <= 8);
     }
 }

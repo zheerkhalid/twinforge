@@ -12,6 +12,42 @@ fn detail_text(d: &Detail) -> String {
             height,
             similarity,
         } => format!("{width} x {height}, {similarity}% similar"),
+        Detail::Video {
+            width,
+            height,
+            duration_ms,
+            fps_x100,
+            bitrate_kbps,
+            codec,
+            similarity,
+            mirrored,
+            cut_at_ms,
+        } => {
+            let mut parts = vec![
+                format!("{width} x {height}"),
+                crate::videos::fmt_clock(*duration_ms),
+            ];
+            if !codec.is_empty() {
+                parts.push(codec.clone());
+            }
+            if *fps_x100 > 0 {
+                parts.push(crate::videos::fmt_fps(*fps_x100));
+            }
+            if *bitrate_kbps > 0 {
+                parts.push(crate::videos::fmt_bitrate(*bitrate_kbps));
+            }
+            parts.push(format!("{similarity}% similar"));
+            if *mirrored {
+                parts.push("mirrored".into());
+            }
+            if let Some(at) = cut_at_ms {
+                parts.push(format!(
+                    "part starting at {}",
+                    crate::videos::fmt_clock(*at)
+                ));
+            }
+            parts.join(", ")
+        }
         Detail::Audio {
             artist,
             title,

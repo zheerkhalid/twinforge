@@ -43,7 +43,10 @@ pub fn scan_with(
             date_filter: true,
         },
         // The other finders have engines of their own.
-        Finder::Duplicates | Finder::SimilarImages | Finder::SimilarMusic => return result,
+        Finder::Duplicates
+        | Finder::SimilarImages
+        | Finder::SimilarVideos
+        | Finder::SimilarMusic => return result,
     };
     progress.set_stage_count(2);
     let tree = walk::walk_with(cfg, options, guard, progress);
@@ -62,7 +65,10 @@ pub fn scan_with(
             }
             Finder::BigFiles => big_files(tree, cfg.big_count, progress),
             Finder::TempFiles => temp_files(tree, progress),
-            Finder::Duplicates | Finder::SimilarImages | Finder::SimilarMusic => Vec::new(),
+            Finder::Duplicates
+            | Finder::SimilarImages
+            | Finder::SimilarVideos
+            | Finder::SimilarMusic => Vec::new(),
         };
     }
     result.cancelled = progress.cancelled();

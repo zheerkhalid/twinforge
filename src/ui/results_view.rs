@@ -13,7 +13,7 @@ use crate::util::{
     extension, file_name, fmt_count, fmt_date, fmt_datetime, fmt_duration, fmt_size, fmt_track,
     parent_text, within,
 };
-use crate::{demo, images, sys};
+use crate::{demo, images, sys, videos};
 use eframe::egui::{
     self, pos2, vec2, Align, Align2, Color32, CornerRadius, Frame, Key, Layout, Margin, Rect,
     RichText, Sense, Stroke, StrokeKind, TextureHandle, Ui,
@@ -167,6 +167,8 @@ impl Thumbs {
             let ((path, side), is_demo) = job;
             let thumb = if is_demo {
                 demo::thumbnail(&path, side)
+            } else if videos::is_video(&path) {
+                videos::load_thumbnail(&path, side)
             } else {
                 images::load_thumbnail(&path, side)
             };
@@ -508,6 +510,7 @@ impl ResultsState {
             if grouped {
                 let rule = match state.result.finder {
                     Finder::SimilarImages => Rule::KeepHighestResolution,
+                    Finder::SimilarVideos => Rule::KeepBestVideo,
                     Finder::SimilarMusic => Rule::KeepBestAudio,
                     _ => Rule::KeepNewest,
                 };
@@ -548,7 +551,7 @@ impl ResultsState {
             && self
                 .focus
                 .and_then(|(g, i)| self.result.groups.get(g)?.items.get(i))
-                .map(|i| images::is_picture(&i.file.path))
+                .map(|i| has_picture(&i.file.path))
                 .unwrap_or(false);
         if comparing {
             COMPARE_W
@@ -904,6 +907,10 @@ impl ResultsState {
                         if finder == Finder::SimilarImages {
                             rules.push(Rule::KeepHighestResolution);
                         }
+                        if finder == Finder::SimilarVideos {
+                            rules.push(Rule::KeepBestVideo);
+                            rules.push(Rule::KeepLongest);
+                        }
                         if finder == Finder::SimilarMusic {
                             rules.push(Rule::KeepBestAudio);
                         }
@@ -920,6 +927,12 @@ impl ResultsState {
                                 }
                                 Rule::KeepOriginalName => {
                                     "Keeps the file whose name does not look like a copy, such as \"photo (1)\" or \"report - Copy\". Among equal names the oldest stays."
+                                }
+                                Rule::KeepBestVideo => {
+                                    "Keeps the video with the highest resolution; among equals the higher bitrate, then the higher frame rate."
+                                }
+                                Rule::KeepLongest => {
+                                    "Keeps the longest video, so shorter cuts are selected."
                                 }
                                 _ => "Selects every other file of each group.",
                             };
@@ -1511,7 +1524,7 @@ impl ResultsState {
             pos2(check_rect.right() + 6.0, rect.center().y - 19.0),
             vec2(38.0, 38.0),
         );
-        let is_pic = !item.file.is_dir && images::is_picture(&item.file.path);
+        let is_pic = !item.file.is_dir && has_picture(&item.file.path);
         let mut drew_picture = false;
         if is_pic && cx.settings.thumbnails {
             if let Some(tex) = self.thumbs.get(ui.ctx(), &item.file.path, 96, cx.demo) {
@@ -1720,7 +1733,7 @@ impl ResultsState {
         let group_items: Vec<Item> = group.items.clone();
         let grouped = self.result.finder.is_grouped();
         let partner = self.partner_of(g, i);
-        let is_pic = images::is_picture(&item.file.path);
+        let is_pic = has_picture(&item.file.path);
         let mut close = false;
 
         Frame::new()
@@ -1768,10 +1781,26 @@ impl ResultsState {
                             };
                             ui.columns(2, |cols| {
                                 cols[0].vertical(|ui| {
-                                    self.preview_card(ui, cx, &item, "This file", show_pictures, 132.0, 512);
+                                    self.preview_card(
+                                        ui,
+                                        cx,
+                                        &item,
+                                        "This file",
+                                        show_pictures,
+                                        132.0,
+                                        512,
+                                    );
                                 });
                                 cols[1].vertical(|ui| {
-                                    self.preview_card(ui, cx, &other, title, show_pictures, 132.0, 512);
+                                    self.preview_card(
+                                        ui,
+                                        cx,
+                                        &other,
+                                        title,
+                                        show_pictures,
+                                        132.0,
+                                        512,
+                                    );
                                 });
                             });
                             ui.add_space(6.0);
@@ -1789,7 +1818,7 @@ impl ResultsState {
                                         );
                                         ui.add(
                                             egui::Label::new(
-                                                RichText::new(images::difference_hint(&item, &other))
+                                                RichText::new(difference_hint(&item, &other))
                                                     .color(p.text),
                                             )
                                             .wrap(),
@@ -1812,7 +1841,9 @@ impl ResultsState {
                             ui.horizontal(|ui| {
                                 if show_pictures
                                     && widgets::ghost_button(ui, &Icon::COMPARE.with("Enlarge"))
-                                        .on_hover_text("Compare the two pictures in a large window")
+                                        .on_hover_text(
+                                            "Compare the two side by side in a large window",
+                                        )
                                         .clicked()
                                 {
                                     events.push(Event::Enlarge);
@@ -1827,15 +1858,24 @@ impl ResultsState {
                             if group_items.len() > 2 {
                                 ui.label(
                                     RichText::new(format!(
-                                        "This group has {} pictures. Click another row to compare it.",
-                                        group_items.len()
+                                        "This group has {} {}. Click another row to compare it.",
+                                        group_items.len(),
+                                        kind_word(&item)
                                     ))
                                     .size(12.5)
                                     .color(p.faint),
                                 );
                             }
                         } else {
-                            self.preview_card(ui, cx, &item, "This file", is_pic && show_pictures, 190.0, 512);
+                            self.preview_card(
+                                ui,
+                                cx,
+                                &item,
+                                "This file",
+                                is_pic && show_pictures,
+                                190.0,
+                                512,
+                            );
                         }
                         if comparing {
                             // The two pictures were compared above.
@@ -1920,7 +1960,7 @@ impl ResultsState {
             let k = self.partner_of(g, i)?;
             let items = &self.result.groups.get(g)?.items;
             let (item, other) = (items.get(i)?.clone(), items.get(k)?.clone());
-            images::is_picture(&item.file.path).then_some((g, i, k, item, other))
+            has_picture(&item.file.path).then_some((g, i, k, item, other))
         });
         let Some((g, i, k, item, other)) = pair else {
             self.big_compare = false;
@@ -1942,7 +1982,8 @@ impl ResultsState {
                     ui.label(
                         RichText::new(if group_len > 2 {
                             format!(
-                                "This group has {group_len} pictures  ·  Up and Down show the next file"
+                                "This group has {group_len} {}  ·  Up and Down show the next file",
+                                kind_word(&item)
                             )
                         } else {
                             "Up and Down show the next file".to_string()
@@ -1976,7 +2017,7 @@ impl ResultsState {
                     );
                     ui.add(
                         egui::Label::new(
-                            RichText::new(images::difference_hint(&item, &other)).color(p.text),
+                            RichText::new(difference_hint(&item, &other)).color(p.text),
                         )
                         .wrap(),
                     );
@@ -2025,6 +2066,11 @@ impl ResultsState {
             let width = ui.available_width();
             let (w, h) = match item.detail {
                 Detail::Image {
+                    width: iw,
+                    height: ih,
+                    ..
+                }
+                | Detail::Video {
                     width: iw,
                     height: ih,
                     ..
@@ -2095,6 +2141,35 @@ impl ResultsState {
                     facts.push(format!("{bitrate_kbps} kbps"));
                 }
             }
+            Detail::Video {
+                width,
+                height,
+                duration_ms,
+                fps_x100,
+                bitrate_kbps,
+                codec,
+                mirrored,
+                cut_at_ms,
+                ..
+            } => {
+                facts.push(format!("{width} x {height}"));
+                facts.push(videos::fmt_clock(*duration_ms));
+                if !codec.is_empty() {
+                    facts.push(codec.clone());
+                }
+                if *fps_x100 > 0 {
+                    facts.push(videos::fmt_fps(*fps_x100));
+                }
+                if *bitrate_kbps > 0 {
+                    facts.push(videos::fmt_bitrate(*bitrate_kbps));
+                }
+                if *mirrored {
+                    facts.push("Mirrored".into());
+                }
+                if let Some(at) = cut_at_ms {
+                    facts.push(format!("A part, from {}", videos::fmt_clock(*at)));
+                }
+            }
             Detail::Shortcut { target } => facts.push(format!("Points to {target} (missing)")),
             Detail::Note(note) => facts.push(note.clone()),
             Detail::None => {}
@@ -2116,6 +2191,29 @@ impl ResultsState {
             egui::Label::new(RichText::new(facts.join("  ·  ")).size(12.5).color(p.text)).wrap(),
         );
         ui.add_space(2.0);
+    }
+}
+
+/// Files that get a picture in the list and the compare panel.
+fn has_picture(path: &Path) -> bool {
+    images::is_picture(path) || videos::is_video(path)
+}
+
+/// "videos" or "pictures", for sentences about a group.
+fn kind_word(item: &Item) -> &'static str {
+    if videos::is_video(&item.file.path) {
+        "videos"
+    } else {
+        "pictures"
+    }
+}
+
+/// How two files of a group differ, in words.
+fn difference_hint(a: &Item, b: &Item) -> String {
+    if matches!(a.detail, Detail::Video { .. }) {
+        videos::difference_hint(a, b)
+    } else {
+        images::difference_hint(a, b)
     }
 }
 
@@ -2206,6 +2304,30 @@ fn detail_lines(item: &Item) -> (String, String) {
             bottom.push(extension(&item.file.path).to_uppercase());
             (top, bottom.join(" · "))
         }
+        Detail::Video {
+            width,
+            height,
+            duration_ms,
+            codec,
+            similarity,
+            mirrored,
+            cut_at_ms,
+            ..
+        } => {
+            let top = format!("{width} x {height} · {}", videos::fmt_clock(*duration_ms));
+            // The short column shows what matters most; the compare panel has the rest.
+            let mut bottom = vec![format!("{similarity}% alike")];
+            if *mirrored {
+                bottom.push("mirrored".into());
+            }
+            if cut_at_ms.is_some() {
+                bottom.push("a part".into());
+            }
+            if bottom.len() == 1 && !codec.is_empty() {
+                bottom.push(codec.clone());
+            }
+            (top, bottom.join(" · "))
+        }
         Detail::Shortcut { target } => ("Target is missing".to_string(), target.clone()),
         Detail::Note(note) => (note.clone(), String::new()),
     }
@@ -2220,6 +2342,10 @@ fn empty_words(finder: Finder) -> (&'static str, &'static str) {
         Finder::SimilarImages => (
             "No similar pictures",
             "No two pictures look alike at this similarity setting. Lower it on the start page to cast a wider net.",
+        ),
+        Finder::SimilarVideos => (
+            "No similar videos",
+            "No two videos look alike with these settings. Lower the similarity, or let lengths differ more, on the start page.",
         ),
         Finder::SimilarMusic => (
             "No similar music",

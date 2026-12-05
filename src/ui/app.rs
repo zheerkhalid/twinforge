@@ -204,6 +204,9 @@ impl App {
             settings.scan.include = options.paths.clone();
         }
         theme::apply_choice(ctx, settings.theme);
+        if !options.demo {
+            crate::videos::set_preview_ffmpeg(crate::videos::ffmpeg_for(&settings.scan));
+        }
 
         let logo = (icon.width > 0).then(|| {
             let image = egui::ColorImage::from_rgba_unmultiplied(
@@ -293,6 +296,10 @@ impl App {
             "setup-pictures" => {
                 self.tab = Tab::Finder(Finder::SimilarImages);
                 self.results.remove(&Finder::SimilarImages);
+            }
+            "setup-videos" => {
+                self.tab = Tab::Finder(Finder::SimilarVideos);
+                self.results.remove(&Finder::SimilarVideos);
             }
             "scanning" if self.demo => {
                 self.results.remove(&Finder::Duplicates);
@@ -854,6 +861,7 @@ impl App {
         match finder {
             Finder::Duplicates => Icon::COPY,
             Finder::SimilarImages => Icon::PICTURE,
+            Finder::SimilarVideos => Icon::PLAY,
             Finder::SimilarMusic => Icon::MUSIC,
             Finder::SameName => Icon::TAG,
             Finder::EmptyFiles => Icon::EMPTY_PAGE,

@@ -4,26 +4,26 @@
 
 # TwinForge
 
-### Find duplicate files and look-alike photos, and get your space back.
+### Find duplicate files, look-alike photos and videos, and get your space back.
 
 A duplicate finder for Windows, written in **Rust**.
-Exact duplicates, similar pictures, similar music and six clean-up finders, with keep-rules that never let you delete the last copy.
+Exact duplicates, similar pictures, similar videos, similar music and six clean-up finders, with keep-rules that never let you delete the last copy.
 Kurdish, Arabic, Persian and Hebrew file names are shown the way File Explorer shows them.
 
 <p>
   <img alt="Platform" src="https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6?style=for-the-badge&logo=windows11&logoColor=white" />
   <img alt="Rust" src="https://img.shields.io/badge/Rust-stable-B7410E?style=for-the-badge&logo=rust&logoColor=white" />
   <img alt="License" src="https://img.shields.io/badge/License-MIT-FF8A1F?style=for-the-badge" />
-  <img alt="EXE size" src="https://img.shields.io/badge/EXE-7.1%20MB-F0502D?style=for-the-badge" />
+  <img alt="EXE size" src="https://img.shields.io/badge/EXE-7.3%20MB-F0502D?style=for-the-badge" />
 </p>
 
 <p>
-  <img alt="Finders" src="https://img.shields.io/badge/finders-9-FF8A1F?style=flat-square" />
+  <img alt="Finders" src="https://img.shields.io/badge/finders-10-FF8A1F?style=flat-square" />
   <img alt="Hash" src="https://img.shields.io/badge/hash-BLAKE3%20%7C%20XXH3-F0502D?style=flat-square" />
   <img alt="Recycle Bin" src="https://img.shields.io/badge/deletes%20to-Recycle%20Bin-10C98F?style=flat-square" />
   <img alt="Setup and portable" src="https://img.shields.io/badge/setup%20%2B%20portable-no%20runtimes-10C98F?style=flat-square" />
   <img alt="No telemetry" src="https://img.shields.io/badge/telemetry-none-10C98F?style=flat-square" />
-  <img alt="Tests" src="https://img.shields.io/badge/tests-134%20passing-10C98F?style=flat-square" />
+  <img alt="Tests" src="https://img.shields.io/badge/tests-150%20passing-10C98F?style=flat-square" />
   <img alt="Made by Zheer Khalid" src="https://img.shields.io/badge/made%20by-Zheer%20Khalid-FF5A4E?style=flat-square" />
 </p>
 
@@ -68,6 +68,19 @@ Kurdish, Arabic, Persian and Hebrew file names are shown the way File Explorer s
 </td>
 </tr>
 <tr>
+<td colspan="2" valign="top">
+
+### 🎬 Similar videos
+- Finds the same video at another resolution, quality or format, with black bars added or removed, mirrored, or with a few seconds trimmed off
+- **Also cuts:** finds a shorter part taken from a longer video and shows where it starts; works on the picture alone, no sound needed
+- Reads MP4, MOV, M4V, WMV, AVI, MKV, 3GP and MPEG-TS with the video codecs of Windows; nothing to download
+- Uses an FFmpeg you already have, if you want, for WebM, FLV and other types; TwinForge does not ship it
+- Shows resolution, length, codec, frame rate and bitrate side by side, with a preview frame and a plain-language difference hint
+- Keep the best picture quality or the longest; remembers videos it has read, so rescans are fast
+
+</td>
+</tr>
+<tr>
 <td valign="top">
 
 ### 🎵 Similar music and clean-up
@@ -81,7 +94,7 @@ Kurdish, Arabic, Persian and Hebrew file names are shown the way File Explorer s
 <td valign="top">
 
 ### ✅ Smart selection
-- Keep newest, oldest, largest, smallest, highest resolution, best audio, shortest or longest path, or by folder order
+- Keep newest, oldest, largest, smallest, highest resolution, best picture quality (videos), longest, best audio, shortest or longest path, or by folder order
 - **Keep the original name:** `photo (1).jpg` and `report - Copy.docx` go, the plain name stays
 - **Keep the copies in this folder**, for every group at once
 - **Reference folders:** files there are never selected
@@ -122,6 +135,10 @@ Kurdish, Arabic, Persian and Hebrew file names are shown the way File Explorer s
 <td width="50%" align="center"><b>Similar pictures, side by side</b><br><img src="docs/screenshots/similar-pictures.png" alt="Similar pictures" /></td>
 </tr>
 <tr>
+<td width="50%" align="center"><b>Similar videos</b><br><img src="docs/screenshots/similar-videos.png" alt="Similar videos" /></td>
+<td width="50%" align="center"><b>Video options</b><br><img src="docs/screenshots/video-setup.png" alt="Video options" /></td>
+</tr>
+<tr>
 <td width="50%" align="center"><b>Large compare window</b><br><img src="docs/screenshots/compare-large.png" alt="Large compare window" /></td>
 <td width="50%" align="center"><b>Settings</b><br><img src="docs/screenshots/settings.png" alt="Settings" /></td>
 </tr>
@@ -149,7 +166,7 @@ Get it from the [**latest release**](https://github.com/zheerkhalid/twinforge/re
 |---|---|
 | `TwinForge-Setup.exe` | Per-user installer with shortcuts and an uninstaller |
 | `TwinForge-x.y.z-portable-x64.zip` | Portable: unzip and run |
-| `TwinForge.exe` | The bare 7.1 MB EXE |
+| `TwinForge.exe` | The bare 7.3 MB EXE |
 
 ## 🛡️ Safety
 
@@ -166,7 +183,9 @@ A duplicate finder deletes files, so the engine itself refuses unsafe actions, n
 
 - Similar-picture matching can produce false matches, especially at lower similarity settings. Look at the compare view before removing.
 - Similar music compares tags only; there is no audio fingerprinting.
-- Not supported yet: similar videos.
+- Similar videos compares pictures, not sound: two different recordings of the same song, or a video whose speed was changed, are not found. A copy with a strong colour grade or heavy cropping may be missed, and at low similarity settings videos with similar scenes (black slides, a fixed camera) can be matched wrongly. Look at the compare view before removing.
+- Videos are read with the codecs of Windows. HEVC needs the HEVC Video Extensions from the Microsoft Store, AV1 and VP9 need their extensions too; without them those videos are listed as "not read", unless FFmpeg is on the PC. Decoding runs on the processor, not the graphics card: a first scan of many long videos takes a while (later scans use the cache).
+- "Also cuts" finds a part when it is at least a few seconds long and mostly not black. A video that is a mix of several others is not taken apart.
 - HEIC, AVIF, JPEG XL and camera RAW pictures are read with the codecs of Windows. Some need a free extension from the Microsoft Store (HEIF Image Extensions, AV1 Video Extension, Raw Image Extension); without it those files are listed as "not read". This path is tested with the codecs every Windows has; it was not tried on real HEIC or RAW files.
 - Right-to-left names are drawn on one line by Windows. Text you type into the search box, and paths inside pop-up messages, still use the plain text drawing and show such letters unjoined.
 - A hidden ("not a match") group is remembered by its file paths, so it comes back when one of its files is moved or renamed. Command line scans do not use the hidden list.
@@ -195,6 +214,7 @@ cargo test
 src/
   dupes.rs / hashing.rs / cache.rs   exact duplicates
   phash.rs / images.rs               similar pictures
+  videos.rs / mf.rs / ffmpeg.rs      similar videos (Windows Media Foundation, optional FFmpeg)
   music.rs / fuzzy.rs                similar music
   finders.rs                         the clean-up finders
   select.rs                          keep-rules

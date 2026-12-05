@@ -21,8 +21,15 @@ Rust crates
   Each crate, and the crates they depend on, is used under its own licence;
   see Cargo.lock for the exact versions and each crate for its terms.
 
-  The perceptual picture hashes, the fuzzy text matching, the selection rules
-  and the guarded action engine are original code written for TwinForge.
+  The perceptual picture hashes, the video fingerprints and their alignment,
+  the fuzzy text matching, the selection rules and the guarded action engine
+  are original code written for TwinForge.
+
+Videos
+  Video frames are decoded by Windows Media Foundation, part of Windows.
+  FFmpeg is not included. If the user already has ffmpeg.exe, TwinForge can
+  run it as a separate program for video types Windows cannot open; FFmpeg
+  is then used under its own licence (LGPL or GPL, depending on the build).
 
 Fonts
   TwinForge loads the Segoe UI and Segoe MDL2 Assets fonts that are installed

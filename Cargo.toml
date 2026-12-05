@@ -1,6 +1,6 @@
 [package]
 name = "twinforge"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
 description = "A safe, fast finder for duplicate files, similar pictures and other clutter on Windows"
 authors = ["Zheer Khalid (https://zheer.dev)"]
@@ -36,6 +36,7 @@ features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Imaging",
+    "Win32_Media_MediaFoundation",
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",

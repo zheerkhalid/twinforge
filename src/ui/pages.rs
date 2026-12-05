@@ -543,11 +543,18 @@ impl App {
                             }
                         },
                     );
-                    let cache = self.app_dir.join("hash-cache.bin");
+                    // Exact duplicates, pictures and videos each keep a file.
+                    let caches: Vec<PathBuf> = ["bin", "pics", "vids"]
+                        .iter()
+                        .map(|ext| self.app_dir.join("hash-cache").with_extension(ext))
+                        .collect();
                     let size = if self.demo {
                         2_311_168
                     } else {
-                        std::fs::metadata(&cache).map(|m| m.len()).unwrap_or(0)
+                        caches
+                            .iter()
+                            .map(|c| std::fs::metadata(c).map(|m| m.len()).unwrap_or(0))
+                            .sum()
                     };
                     setting_row(
                         ui,
@@ -558,9 +565,14 @@ impl App {
                                 if self.demo {
                                     self.toast("Demo mode: nothing is changed on this PC.", false);
                                 } else {
-                                    match std::fs::remove_file(&cache) {
-                                        Ok(()) => self.toast("Cache cleared.", false),
-                                        Err(e) => self.toast(e.to_string(), true),
+                                    let failed = caches
+                                        .iter()
+                                        .filter(|c| c.exists())
+                                        .filter_map(|c| std::fs::remove_file(c).err())
+                                        .next();
+                                    match failed {
+                                        None => self.toast("Cache cleared.", false),
+                                        Some(e) => self.toast(e.to_string(), true),
                                     }
                                 }
                             }
@@ -600,6 +612,71 @@ impl App {
                             }
                         },
                     );
+                });
+                ui.add_space(4.0);
+                widgets::card(ui, |ui| {
+                    widgets::section(ui, "Videos");
+                    let found = if self.demo {
+                        None
+                    } else {
+                        crate::ffmpeg::locate(self.settings.scan.ffmpeg_path.as_deref())
+                    };
+                    let status = match (&found, &self.settings.scan.ffmpeg_path) {
+                        (Some(p), _) => format!("Using {}.", p.to_string_lossy()),
+                        (None, Some(_)) => "The chosen ffmpeg.exe is not there any more.".to_string(),
+                        (None, None) => "Not found on this PC. TwinForge works without it; videos Windows cannot open are listed as not read.".to_string(),
+                    };
+                    let before = (
+                        self.settings.scan.use_ffmpeg,
+                        self.settings.scan.ffmpeg_path.clone(),
+                    );
+                    setting_row(
+                        ui,
+                        "Read more video types with FFmpeg",
+                        &format!("Windows reads MP4, MOV, WMV, AVI and MKV itself. If you have FFmpeg, it can read the rest (WebM, FLV, old DivX). TwinForge does not download it. {status}"),
+                        |ui| {
+                            if widgets::toggle(ui, self.settings.scan.use_ffmpeg, true).clicked() {
+                                self.settings.scan.use_ffmpeg = !self.settings.scan.use_ffmpeg;
+                            }
+                        },
+                    );
+                    setting_row(
+                        ui,
+                        "Where FFmpeg is",
+                        if self.settings.scan.ffmpeg_path.is_some() {
+                            "A file you chose."
+                        } else {
+                            "The first ffmpeg.exe on the PATH."
+                        },
+                        |ui| {
+                            if self.settings.scan.ffmpeg_path.is_some()
+                                && widgets::ghost_button(ui, "Use the PATH").clicked()
+                            {
+                                self.settings.scan.ffmpeg_path = None;
+                            }
+                            if widgets::ghost_button(ui, "Choose ffmpeg.exe").clicked() {
+                                if self.demo {
+                                    self.toast("Demo mode: nothing is changed on this PC.", false);
+                                } else if let Some(file) = rfd::FileDialog::new()
+                                    .set_title("Choose ffmpeg.exe")
+                                    .add_filter("ffmpeg.exe", &["exe"])
+                                    .pick_file()
+                                {
+                                    self.settings.scan.ffmpeg_path = Some(file);
+                                }
+                            }
+                        },
+                    );
+                    if before
+                        != (
+                            self.settings.scan.use_ffmpeg,
+                            self.settings.scan.ffmpeg_path.clone(),
+                        )
+                    {
+                        crate::videos::set_preview_ffmpeg(crate::videos::ffmpeg_for(
+                            &self.settings.scan,
+                        ));
+                    }
                 });
                 ui.add_space(4.0);
                 widgets::card(ui, |ui| {

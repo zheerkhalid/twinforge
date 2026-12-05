@@ -23,6 +23,11 @@ pub enum Rule {
     KeepHighestResolution,
     /// Keep the track with the highest bitrate (then the larger file).
     KeepBestAudio,
+    /// Keep the video with the most pixels, then the highest bitrate, then
+    /// the higher frame rate.
+    KeepBestVideo,
+    /// Keep the longest video (a cut is removed, the full video stays).
+    KeepLongest,
     KeepShortestPath,
     KeepLongestPath,
     /// Keep the file whose name does not look like a copy ("photo (1).jpg",
@@ -41,6 +46,8 @@ impl Rule {
             Rule::KeepSmallest => "Keep the smallest",
             Rule::KeepHighestResolution => "Keep the highest resolution",
             Rule::KeepBestAudio => "Keep the best sound quality",
+            Rule::KeepBestVideo => "Keep the best picture quality",
+            Rule::KeepLongest => "Keep the longest",
             Rule::KeepShortestPath => "Keep the shortest path",
             Rule::KeepLongestPath => "Keep the longest path",
             Rule::KeepOriginalName => "Keep the original name",
@@ -51,8 +58,20 @@ impl Rule {
 
 fn bitrate(i: &Item) -> u32 {
     match i.detail {
-        crate::model::Detail::Audio { bitrate_kbps, .. } => bitrate_kbps,
+        crate::model::Detail::Audio { bitrate_kbps, .. }
+        | crate::model::Detail::Video { bitrate_kbps, .. } => bitrate_kbps,
         _ => 0,
+    }
+}
+
+fn video_facts(i: &Item) -> (u64, u32) {
+    match i.detail {
+        crate::model::Detail::Video {
+            duration_ms,
+            fps_x100,
+            ..
+        } => (duration_ms, fps_x100),
+        _ => (0, 0),
     }
 }
 
@@ -119,6 +138,17 @@ fn prefer(a: &Item, b: &Item, rule: &Rule) -> Ordering {
             .then(b.file.size.cmp(&a.file.size)),
         Rule::KeepBestAudio => bitrate(b)
             .cmp(&bitrate(a))
+            .then(b.file.size.cmp(&a.file.size)),
+        Rule::KeepBestVideo => b
+            .pixels()
+            .cmp(&a.pixels())
+            .then(bitrate(b).cmp(&bitrate(a)))
+            .then(video_facts(b).1.cmp(&video_facts(a).1))
+            .then(b.file.size.cmp(&a.file.size)),
+        Rule::KeepLongest => video_facts(b)
+            .0
+            .cmp(&video_facts(a).0)
+            .then(b.pixels().cmp(&a.pixels()))
             .then(b.file.size.cmp(&a.file.size)),
         Rule::KeepShortestPath => path_len(a).cmp(&path_len(b)),
         Rule::KeepLongestPath => path_len(b).cmp(&path_len(a)),
@@ -428,6 +458,35 @@ mod tests {
         let mut plain = sample();
         apply(&mut plain, &Rule::KeepBestAudio);
         assert_eq!(selected(&plain[0]), [false, true, true]);
+        // Videos: resolution, then bitrate, then frame rate; or the longest.
+        let video = |path: &str, size: u64, w: u32, ms: u64, kbps: u32, fps: u32| {
+            let mut i = item(path, size, 1);
+            i.detail = Detail::Video {
+                width: w,
+                height: w * 9 / 16,
+                duration_ms: ms,
+                fps_x100: fps,
+                bitrate_kbps: kbps,
+                codec: String::new(),
+                similarity: 95,
+                mirrored: false,
+                cut_at_ms: None,
+            };
+            i
+        };
+        let mut clips = vec![Group::new(
+            vec![
+                video(r"X:\v\a.mp4", 900, 1280, 60_000, 9000, 3000),
+                video(r"X:\v\b.mp4", 800, 1920, 60_000, 4000, 2500),
+                video(r"X:\v\c.mp4", 700, 1920, 60_000, 4000, 5000),
+                video(r"X:\v\d.mp4", 600, 1920, 90_000, 3000, 2500),
+            ],
+            "",
+        )];
+        apply(&mut clips, &Rule::KeepBestVideo);
+        assert_eq!(selected(&clips[0]), [true, true, false, true]);
+        apply(&mut clips, &Rule::KeepLongest);
+        assert_eq!(selected(&clips[0]), [true, true, true, false]);
         // A complete tie is settled by path, whatever the listing order.
         let mut tie = vec![Group::new(
             vec![item("X:\\t\\b.bin", 5, 5), item("X:\\t\\a.bin", 5, 5)],
@@ -565,6 +624,8 @@ mod tests {
             Rule::KeepSmallest,
             Rule::KeepHighestResolution,
             Rule::KeepBestAudio,
+            Rule::KeepBestVideo,
+            Rule::KeepLongest,
             Rule::KeepShortestPath,
             Rule::KeepLongestPath,
             Rule::KeepByFolderPriority(vec!["X:\\f1".into(), "X:\\f3".into()]),

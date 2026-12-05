@@ -3,7 +3,7 @@
 //! stable order.
 
 use crate::model::{Finder, Group, Progress, ScanConfig, ScanResult};
-use crate::{dupes, finders, images, music, select};
+use crate::{dupes, finders, images, music, select, videos};
 use std::time::Instant;
 
 /// Runs `finder` over the folders in `cfg`. Read-only.
@@ -12,6 +12,7 @@ pub fn run(finder: Finder, cfg: &ScanConfig, progress: &Progress) -> ScanResult 
     let mut result = match finder {
         Finder::Duplicates => dupes::scan(cfg, progress),
         Finder::SimilarImages => images::scan(cfg, progress),
+        Finder::SimilarVideos => videos::scan(cfg, progress),
         Finder::SimilarMusic => music::scan(cfg, progress),
         other => finders::scan(other, cfg, progress),
     };

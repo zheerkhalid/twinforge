@@ -12,24 +12,29 @@ pub const USAGE: &str = "TwinForge: finds duplicate files, similar pictures and 
   TwinForge.exe                      open the program
   TwinForge.exe <folder> ...         open the program with these folders
   TwinForge.exe --scan <path> ...    scan from the command line (read-only) and print a summary
-        --finder <name>              duplicates (default), pictures, music, names, empty-files,
-                                     empty-folders, shortcuts, big, temp
+        --finder <name>              duplicates (default), pictures, videos, music, names,
+                                     empty-files, empty-folders, shortcuts, big, temp
         --export <file>              write the list as .csv, .json or .html
         --reference <folder>         files there are originals: compared, never marked (repeatable)
         --exclude <folder>           skip this folder (repeatable)
         --skip-name <wildcard>       skip files and folders with this name (repeatable)
         --min-size <size>            e.g. 500KB, 2MB           --max-size <size>
         --ext <list>                 only these types, e.g. jpg,png
-        --similarity <60-100>        for pictures (default 90)
+        --similarity <60-100>        for pictures and videos (default 90)
+        --lengths <percent>|any      videos: how much lengths may differ (default 10);
+                                     any = also find shorter cuts of a longer video
+        --no-mirror                  videos: do not match mirrored copies
+        --ffmpeg <file>|off          videos: an ffmpeg.exe you have for types Windows cannot
+                                     open (default: one on the PATH, if any)
         --hash blake3|xxh3           for duplicates (default blake3)
         --verify                     also compare duplicates byte by byte
         --keep <rule>                mark what a rule would remove: newest, oldest, largest,
-                                     smallest, best-resolution, best-audio, shortest-path,
-                                     longest-path, original-name
+                                     smallest, best-resolution, best-audio, best-video,
+                                     longest, shortest-path, longest-path, original-name
         --no-cache  --no-recursive  --include-hidden  --include-system  --list
   TwinForge.exe --demo               show invented data; nothing on this PC is changed
   TwinForge.exe --screenshot <png>   render the window to a PNG and exit
-        [--view duplicates|pictures|music|names|empty-files|empty-folders|shortcuts|big|temp|
+        [--view duplicates|pictures|videos|music|names|empty-files|empty-folders|shortcuts|big|temp|
                 setup|scanning|confirm|report|history|settings|about|keys] [--pose <name>] [--light]
   TwinForge.exe --selftest [--recycle]
                                      build a throwaway folder tree in the temp folder, scan it,
@@ -56,6 +61,8 @@ fn rule_from(word: &str) -> Option<Rule> {
         "smallest" => Rule::KeepSmallest,
         "best-resolution" => Rule::KeepHighestResolution,
         "best-audio" => Rule::KeepBestAudio,
+        "best-video" => Rule::KeepBestVideo,
+        "longest" => Rule::KeepLongest,
         "shortest-path" => Rule::KeepShortestPath,
         "longest-path" => Rule::KeepLongestPath,
         "original-name" => Rule::KeepOriginalName,
@@ -121,6 +128,32 @@ pub fn parse_scan(args: &[String]) -> Result<ScanRequest, String> {
                     .ok()
                     .filter(|n| (60..=100).contains(n))
                     .ok_or("--similarity takes a number from 60 to 100.")?;
+                req.cfg.video_similarity = req.cfg.similarity;
+            }
+            "--lengths" => {
+                let v = value(&mut i, a)?;
+                req.cfg.video_length_tolerance = if v == "any" {
+                    100
+                } else {
+                    v.trim_end_matches('%')
+                        .parse::<u8>()
+                        .ok()
+                        .filter(|n| *n <= 100)
+                        .ok_or("--lengths takes a percentage from 0 to 100, or any.")?
+                };
+            }
+            "--no-mirror" => req.cfg.video_mirrored = false,
+            "--ffmpeg" => {
+                let v = value(&mut i, a)?;
+                if v == "off" {
+                    req.cfg.use_ffmpeg = false;
+                } else {
+                    let p = PathBuf::from(&v);
+                    if !p.is_file() {
+                        return Err(format!("{v} is not a file."));
+                    }
+                    req.cfg.ffmpeg_path = Some(p);
+                }
             }
             "--hash" => {
                 req.cfg.hash = match value(&mut i, a)?.as_str() {
@@ -354,6 +387,46 @@ mod tests {
         assert_eq!(req.finder, Finder::Duplicates);
         assert_eq!(run(&args(&["--version"])), 0);
         assert_eq!(run(&args(&["--scan"])), 2);
+    }
+
+    #[test]
+    fn parses_video_options() {
+        let t = std::env::temp_dir().to_string_lossy().into_owned();
+        let req = parse_scan(&args(&[
+            "--scan",
+            &t,
+            "--finder",
+            "videos",
+            "--similarity",
+            "80",
+            "--lengths",
+            "any",
+            "--no-mirror",
+            "--ffmpeg",
+            "off",
+            "--keep",
+            "best-video",
+        ]))
+        .unwrap();
+        assert_eq!(req.finder, Finder::SimilarVideos);
+        assert_eq!(req.cfg.video_similarity, 80);
+        assert_eq!(req.cfg.video_length_tolerance, 100);
+        assert!(!req.cfg.video_mirrored && !req.cfg.use_ffmpeg);
+        assert_eq!(req.keep, Some(Rule::KeepBestVideo));
+        let req = parse_scan(&args(&[
+            "--scan",
+            &t,
+            "--lengths",
+            "25%",
+            "--keep",
+            "longest",
+        ]))
+        .unwrap();
+        assert_eq!(req.cfg.video_length_tolerance, 25);
+        assert_eq!(req.keep, Some(Rule::KeepLongest));
+        let err = |list: &[&str]| parse_scan(&args(list)).unwrap_err();
+        assert!(err(&["--scan", &t, "--lengths", "lots"]).contains("percentage"));
+        assert!(err(&["--scan", &t, "--ffmpeg", r"Q:\none\ffmpeg.exe"]).contains("not a file"));
     }
 
     #[test]
