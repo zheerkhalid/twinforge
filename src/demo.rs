@@ -676,6 +676,20 @@ const VIDS: &[&[VidRow]] = &[
         ),
         (
             24,
+            "C:\\Users\\Alex\\Videos\\Wedding\\ceremony graded for the album.mp4",
+            2_901_458_944,
+            1920,
+            1080,
+            1_540_200,
+            2500,
+            "H.264",
+            93,
+            false,
+            None,
+            (2019, 8, 3, 11, 47),
+        ),
+        (
+            24,
             "C:\\Users\\Alex\\Videos\\Old exports\\Wedding ceremony.wmv",
             1_288_490_188,
             1280,
@@ -881,6 +895,8 @@ fn videos() -> ScanResult {
                             similarity: r.8,
                             mirrored: r.9,
                             cut_at_ms: r.10,
+                            // The colour-graded copy is the one only the AI model recognises.
+                            by_ai: r.1.contains("graded"),
                         },
                     )
                 })

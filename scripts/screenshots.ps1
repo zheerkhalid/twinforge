@@ -33,6 +33,7 @@ $shots = @(
     @("report",            "report",         "",         $false),
     @("history",           "history",        "",         $false),
     @("settings",          "settings",       "",         $false),
+    @("settings-videos",   "settings-videos", "",        $false),
     @("about",             "about",          "",         $false),
     @("shortcuts",         "keys",           "",         $false),
     @("light-duplicates",  "duplicates",     "selected", $true),

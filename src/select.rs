@@ -173,10 +173,25 @@ fn prefer(a: &Item, b: &Item, rule: &Rule) -> Ordering {
         .then_with(|| a.file.path.cmp(&b.file.path))
 }
 
-/// The index of the item a rule keeps, among the non-reference items.
+/// A video that is only a part (a shorter cut) of another video in its group.
+fn is_cut(i: &Item) -> bool {
+    matches!(
+        i.detail,
+        crate::model::Detail::Video {
+            cut_at_ms: Some(_),
+            ..
+        }
+    )
+}
+
+/// The index of the item a rule keeps, among the non-reference items. A
+/// part of a video never stands in for the whole video: whenever the group
+/// has a full-length copy, one of those is kept, whatever the rule prefers
+/// (a sharper or newer cut would otherwise get the full video removed).
 fn keeper(group: &Group, rule: &Rule) -> Option<usize> {
+    let whole_exists = group.items.iter().any(|i| !i.reference && !is_cut(i));
     (0..group.items.len())
-        .filter(|&i| !group.items[i].reference)
+        .filter(|&i| !group.items[i].reference && !(whole_exists && is_cut(&group.items[i])))
         .min_by(|&a, &b| prefer(&group.items[a], &group.items[b], rule))
 }
 
@@ -199,6 +214,14 @@ pub fn apply(groups: &mut [Group], rule: &Rule) {
         };
         for (i, item) in group.items.iter_mut().enumerate() {
             item.selected = !item.reference && Some(i) != keep;
+        }
+        // A reference copy that is only a part of the video does not stand
+        // in for the whole video either: the best full-length copy stays.
+        let whole_kept = group.items.iter().any(|i| !i.selected && !is_cut(i));
+        if has_reference && !whole_kept {
+            if let Some(k) = keeper(group, rule).filter(|&k| !is_cut(&group.items[k])) {
+                group.items[k].selected = false;
+            }
         }
     }
     enforce(groups);
@@ -471,6 +494,7 @@ mod tests {
                 similarity: 95,
                 mirrored: false,
                 cut_at_ms: None,
+                by_ai: false,
             };
             i
         };
@@ -487,6 +511,43 @@ mod tests {
         assert_eq!(selected(&clips[0]), [true, true, false, true]);
         apply(&mut clips, &Rule::KeepLongest);
         assert_eq!(selected(&clips[0]), [true, true, true, false]);
+        // A sharper, newer, larger cut of a longer video: whatever the rule,
+        // the full video stays and the cut is selected.
+        let cut = |mut i: Item| {
+            if let Detail::Video { cut_at_ms, .. } = &mut i.detail {
+                *cut_at_ms = Some(30_000);
+            }
+            i
+        };
+        let mut part = vec![Group::new(
+            vec![
+                video(r"X:\v\full.mp4", 800, 1280, 600_000, 2000, 2500),
+                cut(video(r"X:\v\part 4k.mp4", 900, 3840, 60_000, 20000, 6000)),
+            ],
+            "",
+        )];
+        part[0].items[1].file.modified = 99;
+        for rule in [
+            Rule::KeepBestVideo,
+            Rule::KeepHighestResolution,
+            Rule::KeepNewest,
+            Rule::KeepLargest,
+            Rule::KeepShortestPath,
+            Rule::KeepLongest,
+        ] {
+            apply(&mut part, &rule);
+            assert_eq!(selected(&part[0]), [false, true], "{rule:?}");
+        }
+        // The cut is in a reference folder: it stays, and so does the full video.
+        part[0].items[1].reference = true;
+        apply(&mut part, &Rule::KeepBestVideo);
+        assert_eq!(selected(&part[0]), [false, false]);
+        // Two full copies and a reference cut: the better full copy stays.
+        part[0]
+            .items
+            .push(video(r"X:\v\full 480p.mp4", 300, 854, 600_000, 900, 2500));
+        apply(&mut part, &Rule::KeepBestVideo);
+        assert_eq!(selected(&part[0]), [false, false, true]);
         // A complete tie is settled by path, whatever the listing order.
         let mut tie = vec![Group::new(
             vec![item("X:\\t\\b.bin", 5, 5), item("X:\\t\\a.bin", 5, 5)],

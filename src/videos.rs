@@ -25,6 +25,7 @@
 //! 5. **Groups.** Like pictures, without chaining: videos are visited longest
 //!    and sharpest first; each joins the best matching group leader.
 
+use crate::ai;
 use crate::ffmpeg;
 use crate::mf::{self, Frame, VideoInfo};
 use crate::model::{
@@ -136,6 +137,42 @@ impl Source {
         matches!(self, Source::Ffmpeg { .. })
     }
 
+    /// Up to `count` frames in a row, the first at (or just after) `ms`.
+    /// Copies of a video in other containers can be a frame or two apart at
+    /// "the same" moment; the frames that follow let comparisons allow for
+    /// that.
+    pub fn frames_from(
+        &mut self,
+        ms: u64,
+        count: u32,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Vec<Frame>, String> {
+        match self {
+            Source::Windows(r) => {
+                let mut out = Vec::new();
+                if let Some(f) = r.frame_at_until(ms, stop)? {
+                    out.push(f);
+                    while (out.len() as u32) < count {
+                        match r.next_frame()? {
+                            Some(f) => out.push(f),
+                            None => break,
+                        }
+                    }
+                }
+                Ok(out)
+            }
+            Source::Ffmpeg {
+                exe,
+                path,
+                size,
+                info,
+            } => {
+                let ms = ms.min(info.duration_ms.saturating_sub(50));
+                ffmpeg::frames_at(exe, path, ms, count, size.0, size.1, stop)
+            }
+        }
+    }
+
     /// The frame at (or just after) `ms`.
     pub fn frame_at(&mut self, ms: u64) -> Result<Option<Frame>, String> {
         match self {
@@ -165,7 +202,7 @@ impl Source {
                 let mut out: Vec<Frame> = Vec::new();
                 let mut t = from_ms;
                 while t <= to_ms && !progress.cancelled() {
-                    match r.frame_at(t)? {
+                    match r.frame_at_until(t, &|| progress.cancelled())? {
                         Some(f) => {
                             // Low frame rates hand back the same frame twice.
                             if out.last().map(|l| l.time_ms) != Some(f.time_ms) {
@@ -180,7 +217,11 @@ impl Source {
             }
             Source::Ffmpeg {
                 exe, path, size, ..
-            } => ffmpeg::frames_between(exe, path, from_ms, to_ms, step_ms, size.0, size.1),
+            } => {
+                ffmpeg::frames_between(exe, path, from_ms, to_ms, step_ms, size.0, size.1, &|| {
+                    progress.cancelled()
+                })
+            }
         }
     }
 }
@@ -199,6 +240,40 @@ pub struct FrameSig {
     pub mirror: u64,
     /// Black, white or one colour: left out of comparisons.
     pub blank: bool,
+    /// Hashes of the next two frames (the frame's own hash when there is
+    /// none, or when it is blank). Two copies of a video in different
+    /// containers often land a frame or two apart at "the same" moment, which
+    /// matters in fast scenes; comparing with the neighbours allows for that.
+    pub near: [u64; NEAR],
+    pub near_mirror: [u64; NEAR],
+}
+
+/// How many following frames are kept next to each sampled frame.
+pub const NEAR: usize = 2;
+
+impl FrameSig {
+    /// The frame's hash and its neighbours' (mirrored when asked).
+    fn hashes(&self, mirror: bool) -> [u64; NEAR + 1] {
+        if mirror {
+            [self.mirror, self.near_mirror[0], self.near_mirror[1]]
+        } else {
+            [self.hash, self.near[0], self.near[1]]
+        }
+    }
+}
+
+/// Differing bits between two sampled moments: the closest pair among the
+/// frames and their neighbours, so that copies a frame or two apart still
+/// line up. `a` is taken mirrored when asked.
+pub fn distance(a: &FrameSig, b: &FrameSig, mirror: bool) -> u32 {
+    let (ha, hb) = (a.hashes(mirror), b.hashes(false));
+    // Each offset from two frames early to two frames late once.
+    let d = |x: u64, y: u64| (x ^ y).count_ones();
+    d(ha[0], hb[0])
+        .min(d(ha[0], hb[1]))
+        .min(d(ha[0], hb[2]))
+        .min(d(ha[1], hb[0]))
+        .min(d(ha[2], hb[0]))
 }
 
 /// Everything the comparison needs to know about one video.
@@ -207,6 +282,8 @@ pub struct Fingerprint {
     pub info: VideoInfo,
     /// In time order.
     pub frames: Vec<FrameSig>,
+    /// What the optional AI model saw in each frame (see [`crate::ai`]).
+    pub ai: Option<ai::AiPrint>,
 }
 
 impl Fingerprint {
@@ -241,7 +318,7 @@ pub fn sample_times(duration_ms: u64) -> Vec<u64> {
 }
 
 /// Brightness of each pixel of a frame.
-fn luma(frame: &Frame) -> Vec<f32> {
+pub(crate) fn luma(frame: &Frame) -> Vec<f32> {
     frame
         .rgb
         .as_chunks::<3>()
@@ -321,50 +398,139 @@ pub fn frame_sig(frame: &Frame) -> FrameSig {
     let px = luma(frame);
     let b = content_box(&px, w, h);
     let gray = Gray::from_values(shrink_box(&px, w, b));
+    let (hash, mirror) = (
+        phash::perceptual(&gray),
+        phash::perceptual(&gray.oriented(0, true)),
+    );
     FrameSig {
         time_ms: frame.time_ms.min(u32::MAX as u64) as u32,
-        hash: phash::perceptual(&gray),
-        mirror: phash::perceptual(&gray.oriented(0, true)),
+        hash,
+        mirror,
         blank: gray.spread() < BLANK_SPREAD,
+        near: [hash; NEAR],
+        near_mirror: [mirror; NEAR],
+    }
+}
+
+/// The fingerprint of a frame and the frames right after it.
+pub fn run_sig(frames: &[Frame]) -> Option<FrameSig> {
+    let mut sig = frame_sig(frames.first()?);
+    for (k, f) in frames.iter().skip(1).take(NEAR).enumerate() {
+        let next = frame_sig(f);
+        if !next.blank {
+            sig.near[k] = next.hash;
+            sig.near_mirror[k] = next.mirror;
+        }
+    }
+    Some(sig)
+}
+
+/// The frame rate seen in the frame times, when the container reports a
+/// clearly wrong one (Matroska files often say half the real rate).
+/// `gaps` are the times between neighbouring frames, in milliseconds.
+fn measured_fps(reported_x100: u32, gaps: &mut [u32]) -> u32 {
+    if gaps.len() < 4 {
+        return reported_x100;
+    }
+    gaps.sort_unstable();
+    let mid = &gaps[gaps.len() / 4..gaps.len() - gaps.len() / 4];
+    let mean = mid.iter().sum::<u32>() as f64 / mid.len().max(1) as f64;
+    if mean < 1.0 {
+        return reported_x100;
+    }
+    let seen = 100_000.0 / mean;
+    // Snap to the usual rates; the times are only known to the millisecond.
+    let usual = [
+        1198.8, 1200.0, 1500.0, 2397.6, 2400.0, 2500.0, 2997.0, 3000.0, 4800.0, 5000.0, 5994.0,
+        6000.0, 10000.0, 11988.0, 12000.0,
+    ];
+    let snapped = usual
+        .iter()
+        .copied()
+        .min_by(|x, y| (x - seen).abs().total_cmp(&(y - seen).abs()))
+        .filter(|u| (u - seen).abs() <= seen * 0.02)
+        .unwrap_or(seen);
+    let off = reported_x100 == 0 || (reported_x100 as f64 - snapped).abs() > snapped * 0.05;
+    if off {
+        snapped.round() as u32
+    } else {
+        reported_x100
     }
 }
 
 /// Frames are decoded at this size for fingerprints.
 pub const GRID_SIZE: Size = Size::Exact(GRID, GRID);
 
-/// Reads a video and takes its fingerprint.
+/// Longest time one video may take to read (a damaged file, or a key frame
+/// only every few minutes); it is then reported and skipped.
+pub const FILE_TIME_LIMIT: std::time::Duration = std::time::Duration::from_secs(180);
+
+/// Reads a video and takes its fingerprint (and what the AI model sees in
+/// it, when `model` is given).
 pub fn fingerprint(
     path: &Path,
     ffmpeg: Option<&Path>,
+    model: Option<&dyn ai::Embed>,
     progress: &Progress,
 ) -> Result<Fingerprint, String> {
     let mut source = Source::open(path, Size::Exact(GRID, GRID), ffmpeg)?;
-    fingerprint_from(&mut source, progress)
+    fingerprint_from(&mut source, model, progress)
 }
 
 /// The fingerprint from an open video.
-pub fn fingerprint_from(source: &mut Source, progress: &Progress) -> Result<Fingerprint, String> {
-    let info = source.info().clone();
+pub fn fingerprint_from(
+    source: &mut Source,
+    model: Option<&dyn ai::Embed>,
+    progress: &Progress,
+) -> Result<Fingerprint, String> {
+    let mut info = source.info().clone();
     if info.duration_ms == 0 {
         return Err("the length of this video is unknown".into());
     }
+    let started = std::time::Instant::now();
+    let stop = || progress.cancelled() || started.elapsed() > FILE_TIME_LIMIT;
     let mut frames: Vec<FrameSig> = Vec::new();
+    let mut pictures: Vec<Option<Vec<u8>>> = Vec::new();
+    let mut gaps: Vec<u32> = Vec::new();
     for t in sample_times(info.duration_ms) {
-        if progress.cancelled() {
-            return Err("cancelled".into());
-        }
-        if let Some(f) = source.frame_at(t)? {
-            let sig = frame_sig(&f);
-            // Never the same frame twice (very short or very slow videos).
-            if frames.last().map(|l| l.time_ms) != Some(sig.time_ms) {
-                frames.push(sig);
+        let run = match source.frames_from(t, NEAR as u32 + 1, &stop) {
+            Ok(run) => run,
+            Err(_) if progress.cancelled() => return Err("cancelled".into()),
+            Err(e) if e == mf::STOPPED => {
+                return Err(format!(
+                    "reading this video took more than {} minutes; it was skipped",
+                    FILE_TIME_LIMIT.as_secs() / 60
+                ))
             }
+            Err(e) => return Err(e),
+        };
+        if !source.by_ffmpeg() {
+            for w in run.windows(2) {
+                if w[1].time_ms > w[0].time_ms {
+                    gaps.push((w[1].time_ms - w[0].time_ms) as u32);
+                }
+            }
+        }
+        let Some(sig) = run_sig(&run) else { continue };
+        // Never the same frame twice (very short or very slow videos).
+        if frames.last().map(|l| l.time_ms) != Some(sig.time_ms) {
+            if model.is_some() {
+                pictures.push((!sig.blank).then(|| ai::prepare(&run[0])));
+            }
+            frames.push(sig);
         }
     }
     if frames.is_empty() {
         return Err("no frame of this video could be decoded".into());
     }
-    Ok(Fingerprint { info, frames })
+    if !source.by_ffmpeg() {
+        info.fps_x100 = measured_fps(info.fps_x100, &mut gaps);
+    }
+    let ai = match model {
+        Some(m) => Some(ai::AiPrint::from_pictures(m, &pictures)?),
+        None => None,
+    };
+    Ok(Fingerprint { info, frames, ai })
 }
 
 // --------------------------------------------------------------------------------------
@@ -380,6 +546,8 @@ pub struct Match {
     pub mirrored: bool,
     /// Where the shorter video (the first one given) starts inside the longer.
     pub offset_ms: i64,
+    /// Found by the AI model (the frame hashes alone did not match).
+    pub ai: bool,
 }
 
 /// What the quick comparison concluded.
@@ -399,6 +567,8 @@ pub struct Rules {
     /// Percent the lengths may differ; 100 = also shorter cuts.
     pub length_tolerance: u8,
     pub mirrored: bool,
+    /// Also compare what the AI model saw (when both videos have it).
+    pub ai: bool,
 }
 
 impl Rules {
@@ -407,6 +577,7 @@ impl Rules {
             similarity: cfg.video_similarity.clamp(50, 100),
             length_tolerance: cfg.video_length_tolerance.min(100),
             mirrored: cfg.video_mirrored,
+            ai: cfg.video_ai,
         }
     }
 
@@ -458,8 +629,7 @@ fn score(a: &Fingerprint, b: &Fingerprint, shift: i64, mirror: bool) -> (u8, usi
             }
         }
         if let Some(fb) = best.filter(|f| !f.blank) {
-            let ha = if mirror { fa.mirror } else { fa.hash };
-            distances.push((ha ^ fb.hash).count_ones());
+            distances.push(distance(fa, fb, mirror));
         }
     }
     let n = distances.len();
@@ -472,8 +642,115 @@ fn enough(compared: usize, informative: usize) -> bool {
 }
 
 /// Quick comparison of two fingerprints from the cache. `a` must be the
-/// shorter (or equally long) video.
+/// shorter (or equally long) video. The frame hashes decide first; when they
+/// do not find a match and AI matching is on, the model's view decides.
 pub fn compare(a: &Fingerprint, b: &Fingerprint, rules: &Rules) -> Verdict {
+    let verdict = compare_hashes(a, b, rules);
+    if matches!(verdict, Verdict::Same(_)) || !rules.ai {
+        return verdict;
+    }
+    match compare_ai(a, b) {
+        Some(m) => Verdict::Same(m),
+        None => verdict,
+    }
+}
+
+/// The AI similarity of `a` starting `shift` ms into `b`: the average cosine
+/// of the best 80% of the lined-up frames, and how many were compared.
+fn score_ai(
+    a: &Fingerprint,
+    b: &Fingerprint,
+    pa: &ai::AiPrint,
+    pb: &ai::AiPrint,
+    shift: i64,
+) -> (f32, usize) {
+    // The model sees the content of a scene, which changes slowly: frames
+    // a little further apart still compare.
+    let tolerance = (b.step_ms() / 2 + 500) as i64;
+    let mut sims: Vec<f32> = Vec::with_capacity(a.frames.len());
+    for (i, fa) in a.frames.iter().enumerate() {
+        let Some(va) = pa.vector(i) else { continue };
+        let target = fa.time_ms as i64 + shift;
+        let at = b.frames.partition_point(|f| (f.time_ms as i64) < target);
+        let nearest = [at.wrapping_sub(1), at]
+            .into_iter()
+            .filter(|&k| k < b.frames.len())
+            .min_by_key(|&k| (b.frames[k].time_ms as i64 - target).abs());
+        if let Some(k) = nearest {
+            if (b.frames[k].time_ms as i64 - target).abs() <= tolerance {
+                if let Some(vb) = pb.vector(k) {
+                    sims.push(ai::cosine(va, vb));
+                }
+            }
+        }
+    }
+    if sims.is_empty() {
+        return (0.0, 0);
+    }
+    let n = sims.len();
+    sims.sort_unstable_by(|x, y| y.total_cmp(x));
+    let keep = (n * 4).div_ceil(5).max(1);
+    (sims[..keep].iter().sum::<f32>() / keep as f32, n)
+}
+
+/// The comparison by the AI model, lined up in time like the hashes.
+fn compare_ai(a: &Fingerprint, b: &Fingerprint) -> Option<Match> {
+    let (pa, pb) = (a.ai.as_ref()?, b.ai.as_ref()?);
+    if !pa.compatible(pb) || pa.overall(pb) < ai::PREFILTER {
+        return None;
+    }
+    let with_vec = |f: &Fingerprint, p: &ai::AiPrint| -> Vec<usize> {
+        (0..f.frames.len())
+            .filter(|&i| p.vector(i).is_some())
+            .collect()
+    };
+    let (ia, ib) = (with_vec(a, pa), with_vec(b, pb));
+    if ia.is_empty() || ib.is_empty() {
+        return None;
+    }
+    let (da, db) = (a.info.duration_ms as i64, b.info.duration_ms as i64);
+    let (lo, hi) = (-1000i64, (db - da).max(0) + 1000);
+    let mut bins: HashMap<i64, Vec<i64>> = HashMap::new();
+    let bin = (b.step_ms().max(a.step_ms()) as i64).max(500);
+    for &i in &ia {
+        let va = pa.vector(i)?;
+        for &j in &ib {
+            if ai::cosine(va, pb.vector(j)?) >= ai::VOTE {
+                let shift = b.frames[j].time_ms as i64 - a.frames[i].time_ms as i64;
+                if (lo..=hi).contains(&shift) {
+                    bins.entry(shift.div_euclid(bin)).or_default().push(shift);
+                }
+            }
+        }
+    }
+    let mut peaks: Vec<(usize, i64)> = bins
+        .into_values()
+        .map(|mut v| {
+            v.sort_unstable();
+            (v.len(), v[v.len() / 2])
+        })
+        .collect();
+    peaks.sort_by(|x, y| y.0.cmp(&x.0).then(x.1.cmp(&y.1)));
+    let mut tries = vec![0, (db - da).max(0)];
+    tries.extend(peaks.into_iter().take(3).map(|p| p.1));
+    let mut best: Option<(f32, i64)> = None;
+    for shift in tries {
+        let (sim, compared) = score_ai(a, b, pa, pb, shift);
+        if enough(compared, ia.len()) && best.map(|b| sim > b.0).unwrap_or(true) {
+            best = Some((sim, shift));
+        }
+    }
+    let (sim, shift) = best?;
+    (sim >= ai::SAME).then(|| Match {
+        similarity: (sim * 100.0).round().clamp(0.0, 100.0) as u8,
+        mirrored: false,
+        offset_ms: shift,
+        ai: true,
+    })
+}
+
+/// The comparison by the frame hashes.
+fn compare_hashes(a: &Fingerprint, b: &Fingerprint, rules: &Rules) -> Verdict {
     let (da, db) = (a.info.duration_ms as i64, b.info.duration_ms as i64);
     let informative = a.informative();
     if informative == 0 || b.informative() == 0 {
@@ -493,9 +770,8 @@ pub fn compare(a: &Fingerprint, b: &Fingerprint, rules: &Rules) -> Verdict {
     let mut votes: Vec<(bool, i64)> = Vec::new();
     for &m in mirrors {
         for fa in a.frames.iter().filter(|f| !f.blank) {
-            let ha = if m { fa.mirror } else { fa.hash };
             for fb in b.frames.iter().filter(|f| !f.blank) {
-                if (ha ^ fb.hash).count_ones() <= vote_limit {
+                if distance(fa, fb, m) <= vote_limit {
                     let shift = fb.time_ms as i64 - fa.time_ms as i64;
                     if (lo..=hi).contains(&shift) {
                         votes.push((m, shift));
@@ -536,6 +812,7 @@ pub fn compare(a: &Fingerprint, b: &Fingerprint, rules: &Rules) -> Verdict {
             similarity: sim,
             mirrored: m,
             offset_ms: shift,
+            ai: false,
         };
         let better = match best {
             None => true,
@@ -578,6 +855,7 @@ pub fn compare(a: &Fingerprint, b: &Fingerprint, rules: &Rules) -> Verdict {
                             similarity: 0,
                             mirrored: m,
                             offset_ms: shift,
+                            ai: false,
                         },
                     ));
                 }
@@ -611,7 +889,7 @@ pub fn check(
     progress: &Progress,
 ) -> Result<Option<Match>, String> {
     let mut source = Source::open(b_path, Size::Exact(GRID, GRID), ffmpeg)?;
-    let pick = |fa: &FrameSig| if hint.mirrored { fa.mirror } else { fa.hash };
+    let stop = || progress.cancelled();
     let usable: Vec<&FrameSig> = a.frames.iter().filter(|f| !f.blank).collect();
     if usable.is_empty() {
         return Ok(None);
@@ -629,7 +907,7 @@ pub fn check(
         let frames = source.frames_between(from as u64, to as u64, 100, progress)?;
         let best = frames
             .iter()
-            .map(|f| ((pick(fa) ^ frame_sig(f).hash).count_ones(), f.time_ms))
+            .map(|f| (distance(fa, &frame_sig(f), hint.mirrored), f.time_ms))
             .min();
         if let Some((d, t)) = best {
             if d <= limit + 4 {
@@ -651,10 +929,14 @@ pub fn check(
         if t < 0 || t > db {
             continue;
         }
-        if let Some(f) = source.frame_at(t as u64)? {
-            let fb = frame_sig(&f);
+        let run = match source.frames_from(t as u64, NEAR as u32 + 1, &stop) {
+            Ok(run) => run,
+            Err(_) if progress.cancelled() => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        if let Some(fb) = run_sig(&run) {
             if !fb.blank {
-                distances.push((pick(fa) ^ fb.hash).count_ones());
+                distances.push(distance(fa, &fb, hint.mirrored));
             }
         }
         if progress.cancelled() {
@@ -669,6 +951,7 @@ pub fn check(
         similarity: sim,
         mirrored: hint.mirrored,
         offset_ms: shift,
+        ai: false,
     }))
 }
 
@@ -683,11 +966,26 @@ struct Known {
     print: Fingerprint,
 }
 
-const CACHE_MAGIC: &[u8; 8] = b"TFVIDS1\n";
+/// Version 2: frames carry their neighbours' hashes, the date is exact to
+/// 100 ns, and an optional block holds what the AI model saw.
+const CACHE_MAGIC: &[u8; 8] = b"TFVIDS2\n";
 const CACHE_MAX_ENTRIES: usize = 500_000;
+/// Bytes per stored frame.
+const FRAME_BYTES: usize = 4 + 8 + 8 + 1 + 16 * NEAR;
 
 fn cache_file(cfg: &ScanConfig) -> Option<PathBuf> {
     cfg.cache_path.as_ref().map(|p| p.with_extension("vids"))
+}
+
+/// The last-write time of a file in 100 ns steps, so that a file rewritten
+/// within the same second (with the same size) is still seen as changed.
+fn exact_modified(path: &Path, fallback_secs: i64) -> i64 {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| (d.as_nanos() / 100).min(i64::MAX as u128) as i64)
+        .unwrap_or(fallback_secs.saturating_mul(10_000_000))
 }
 
 fn load_cache(path: &Path) -> HashMap<String, Known> {
@@ -707,6 +1005,7 @@ fn load_cache(path: &Path) -> HashMap<String, Known> {
         r.read_exact(&mut buf).ok()?;
         Some(buf)
     };
+    let u16_of = |b: &[u8]| u16::from_le_bytes([b[0], b[1]]);
     let u32_of = |b: &[u8]| u32::from_le_bytes(b[..4].try_into().unwrap_or([0; 4]));
     let u64_of = |b: &[u8]| u64::from_le_bytes(b[..8].try_into().unwrap_or([0; 8]));
     while let Some(len) = take(4) {
@@ -725,22 +1024,44 @@ fn load_cache(path: &Path) -> HashMap<String, Known> {
             break;
         };
         let Some(count) = take(2) else { break };
-        let count = u16::from_le_bytes([count[0], count[1]]) as usize;
+        let count = u16_of(&count) as usize;
         if count as u64 > MAX_FRAMES + 2 {
             break;
         }
-        let Some(raw) = take(count * 21) else { break };
+        let Some(raw) = take(count * FRAME_BYTES) else {
+            break;
+        };
         let frames = raw
-            .as_chunks::<21>()
+            .as_chunks::<FRAME_BYTES>()
             .0
             .iter()
-            .map(|c| FrameSig {
-                time_ms: u32_of(&c[0..4]),
-                hash: u64_of(&c[4..12]),
-                mirror: u64_of(&c[12..20]),
-                blank: c[20] != 0,
+            .map(|c| {
+                let at = |k: usize| u64_of(&c[21 + 8 * k..]);
+                FrameSig {
+                    time_ms: u32_of(&c[0..4]),
+                    hash: u64_of(&c[4..12]),
+                    mirror: u64_of(&c[12..20]),
+                    blank: c[20] != 0,
+                    near: [at(0), at(1)],
+                    near_mirror: [at(2), at(3)],
+                }
             })
             .collect();
+        let Some(ai_head) = take(6) else { break };
+        let (tag, dim) = (u32_of(&ai_head[..4]), u16_of(&ai_head[4..6]) as usize);
+        if dim > 4096 {
+            break;
+        }
+        let ai = if dim > 0 {
+            let Some(raw) = take(count * dim) else { break };
+            Some(ai::AiPrint::new(
+                tag,
+                dim as u16,
+                raw.into_iter().map(|b| b as i8).collect(),
+            ))
+        } else {
+            None
+        };
         map.insert(
             key,
             Known {
@@ -756,6 +1077,7 @@ fn load_cache(path: &Path) -> HashMap<String, Known> {
                         codec,
                     },
                     frames,
+                    ai,
                 },
             },
         );
@@ -774,6 +1096,7 @@ fn save_cache(path: &Path, map: &HashMap<String, Known>) -> std::io::Result<()> 
         for (key, k) in map.iter().take(CACHE_MAX_ENTRIES) {
             let info = &k.print.info;
             let codec = &info.codec.as_bytes()[..info.codec.len().min(255)];
+            let frames = &k.print.frames[..k.print.frames.len().min(u16::MAX as usize)];
             out.write_all(&(key.len() as u32).to_le_bytes())?;
             out.write_all(key.as_bytes())?;
             out.write_all(&k.size.to_le_bytes())?;
@@ -784,12 +1107,24 @@ fn save_cache(path: &Path, map: &HashMap<String, Known>) -> std::io::Result<()> 
             out.write_all(&info.fps_x100.to_le_bytes())?;
             out.write_all(&[info.turns, codec.len() as u8])?;
             out.write_all(codec)?;
-            out.write_all(&(k.print.frames.len() as u16).to_le_bytes())?;
-            for f in &k.print.frames {
+            out.write_all(&(frames.len() as u16).to_le_bytes())?;
+            for f in frames {
                 out.write_all(&f.time_ms.to_le_bytes())?;
                 out.write_all(&f.hash.to_le_bytes())?;
                 out.write_all(&f.mirror.to_le_bytes())?;
                 out.write_all(&[u8::from(f.blank)])?;
+                for h in f.near.iter().chain(&f.near_mirror) {
+                    out.write_all(&h.to_le_bytes())?;
+                }
+            }
+            match &k.print.ai {
+                Some(p) if p.vecs.len() == frames.len() * p.dim as usize => {
+                    out.write_all(&p.tag.to_le_bytes())?;
+                    out.write_all(&p.dim.to_le_bytes())?;
+                    let raw: Vec<u8> = p.vecs.iter().map(|v| *v as u8).collect();
+                    out.write_all(&raw)?;
+                }
+                _ => out.write_all(&[0u8; 6])?,
             }
         }
         out.flush()?;
@@ -846,6 +1181,23 @@ fn rank_key(
     )
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests put a stand-in AI model here.
+    static TEST_MODEL: std::cell::RefCell<Option<std::sync::Arc<dyn ai::Embed>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn model_override() -> Option<Result<std::sync::Arc<dyn ai::Embed>, String>> {
+    TEST_MODEL.with(|m| m.borrow().clone().map(Ok))
+}
+
+#[cfg(not(test))]
+fn model_override() -> Option<Result<std::sync::Arc<dyn ai::Embed>, String>> {
+    None
+}
+
 /// Finds groups of videos that look alike.
 pub fn scan(cfg: &ScanConfig, progress: &Progress) -> ScanResult {
     scan_with(cfg, &Guard::real(), progress)
@@ -869,7 +1221,25 @@ pub fn scan_with(cfg: &ScanConfig, guard: &Guard, progress: &Progress) -> ScanRe
         return result;
     }
     let ffmpeg = ffmpeg_for(cfg);
-    let rules = Rules::from(cfg);
+    let mut rules = Rules::from(cfg);
+    // The AI model, when switched on and downloaded.
+    let model: Option<std::sync::Arc<dyn ai::Embed>> = if cfg.video_ai {
+        let dir = cfg.ai_dir.clone().unwrap_or_else(ai::default_dir);
+        match model_override()
+            .or_else(|| Some(ai::load(&dir)))
+            .transpose()
+        {
+            Ok(m) => m,
+            Err(e) => {
+                result.errors.push(format!("AI matching was skipped: {e}"));
+                rules.ai = false;
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let model_ref: Option<&dyn ai::Embed> = model.as_deref();
 
     // Stage 2: fingerprints, several videos at a time.
     let cache_path = cache_file(cfg);
@@ -892,9 +1262,15 @@ pub fn scan_with(cfg: &ScanConfig, guard: &Guard, progress: &Progress) -> ScanRe
                 let file = &files[i];
                 progress.set_current(&file.path);
                 let key = norm_path(&file.path.to_string_lossy());
-                let known = cache_ref
-                    .get(&key)
-                    .filter(|k| k.size == file.size && k.modified == file.modified);
+                let modified = exact_modified(&file.path, file.modified);
+                let known = cache_ref.get(&key).filter(|k| {
+                    k.size == file.size
+                        && k.modified == modified
+                        // With AI matching on, what the model saw is needed too.
+                        && model_ref.is_none_or(|m| {
+                            k.print.ai.as_ref().is_some_and(|p| p.tag == m.tag())
+                        })
+                });
                 let outcome = match known {
                     Some(k) => {
                         hits.fetch_add(1, Ordering::Relaxed);
@@ -904,7 +1280,7 @@ pub fn scan_with(cfg: &ScanConfig, guard: &Guard, progress: &Progress) -> ScanRe
                         // A decoder bug must not take the whole scan down.
                         let path = file.path.clone();
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            fingerprint(&path, ffmpeg_ref, progress)
+                            fingerprint(&path, ffmpeg_ref, model_ref, progress)
                         }))
                         .unwrap_or_else(|_| Err("the video could not be decoded".into()))
                         .inspect(|print| {
@@ -914,7 +1290,7 @@ pub fn scan_with(cfg: &ScanConfig, guard: &Guard, progress: &Progress) -> ScanRe
                                     key.clone(),
                                     Known {
                                         size: file.size,
-                                        modified: file.modified,
+                                        modified,
                                         print: print.clone(),
                                     },
                                 ));
@@ -961,6 +1337,8 @@ pub fn scan_with(cfg: &ScanConfig, guard: &Guard, progress: &Progress) -> ScanRe
                 .push(format!("The video cache could not be saved: {e}"));
         }
     }
+    // The cache is on disk now; the comparisons need only the clips.
+    drop(cache);
     let mut clips = found.into_inner().unwrap_or_default();
     clips.sort_by_key(|(i, _)| *i);
     let clips: Vec<Clip> = clips.into_iter().map(|(_, c)| c).collect();
@@ -1017,7 +1395,9 @@ pub fn scan_with(cfg: &ScanConfig, guard: &Guard, progress: &Progress) -> ScanRe
         return result;
     }
 
-    // Stage 4: the exact check for promising pairs.
+    // Stage 4: the exact check for promising pairs, the most promising first
+    // when there are too many.
+    checks.sort_by_key(|(a, b, m)| (std::cmp::Reverse(m.similarity), *a, *b));
     checks.truncate(MAX_CHECKS);
     progress.set_stage("Checking possible matches", checks.len() as u64, 0);
     if !checks.is_empty() {
@@ -1119,6 +1499,7 @@ pub fn scan_with(cfg: &ScanConfig, guard: &Guard, progress: &Progress) -> ScanRe
                         similarity: m.map(|m| m.similarity).unwrap_or(100),
                         mirrored: m.map(|m| m.mirrored).unwrap_or(false),
                         cut_at_ms,
+                        by_ai: m.map(|m| m.ai).unwrap_or(false),
                     },
                 )
             })
@@ -1210,6 +1591,7 @@ pub fn difference_hint(a: &Item, b: &Item) -> String {
         sim: u8,
         mirrored: bool,
         cut: Option<u64>,
+        by_ai: bool,
     }
     fn view(i: &Item) -> Option<V<'_>> {
         match &i.detail {
@@ -1222,6 +1604,7 @@ pub fn difference_hint(a: &Item, b: &Item) -> String {
                 similarity,
                 mirrored,
                 cut_at_ms,
+                by_ai,
                 ..
             } => Some(V {
                 w: *width,
@@ -1232,6 +1615,7 @@ pub fn difference_hint(a: &Item, b: &Item) -> String {
                 sim: *similarity,
                 mirrored: *mirrored,
                 cut: *cut_at_ms,
+                by_ai: *by_ai,
             }),
             _ => None,
         }
@@ -1315,6 +1699,13 @@ pub fn difference_hint(a: &Item, b: &Item) -> String {
         }
         out.push("Same resolution and length, slightly different files.".into());
     }
+    if x.by_ai || y.by_ai {
+        out.push(
+            "Matched by AI: the pictures differ more than size or quality explain \
+             (colour, cropping, a logo or subtitles, or another intro)."
+                .into(),
+        );
+    }
     let alike = x.sim.min(y.sim);
     if alike < 95 {
         out.push(format!("Looks {alike}% alike: watch both before removing."));
@@ -1351,6 +1742,20 @@ mod tests {
         fps: u32,
         kbps: u32,
         mirror: bool,
+        /// A new scene this often; each scene pans sideways by `pan` frame
+        /// widths over its length.
+        scene_ms: u64,
+        pan: f32,
+        /// The content is this many frames ahead of the time stamps (what a
+        /// copy in another container can look like).
+        ahead: u32,
+        /// Re-edits: cut this share off every side and blow the rest up,
+        /// change the colours, put a logo in a corner.
+        crop: f32,
+        tint: bool,
+        logo: bool,
+        /// Scenes show these pictures in turn instead of generated ones.
+        photos: &'static [&'static str],
     }
 
     impl Clip {
@@ -1365,14 +1770,34 @@ mod tests {
                 fps: 10,
                 kbps: 1500,
                 mirror: false,
+                scene_ms: 3000,
+                pan: 0.2,
+                ahead: 0,
+                crop: 0.0,
+                tint: false,
+                logo: false,
+                photos: &[],
+            }
+        }
+
+        /// Fast action: 30 frames per second, a new scene every second, and
+        /// the camera sweeping two and a half frame widths a second.
+        fn fast(seed: u32, secs: u64) -> Clip {
+            Clip {
+                fps: 30,
+                kbps: 4000,
+                scene_ms: 1000,
+                pan: 2.5,
+                ..Clip::new(seed, secs)
             }
         }
     }
 
-    /// A made-up film: a new scene every 3 seconds, each slowly panning
-    /// sideways. The content depends only on the time, not on the frame size.
+    /// A made-up film: a new scene every `scene_ms`, each panning sideways.
+    /// The content depends only on the time, not on the frame size.
     fn write(path: &Path, c: Clip) {
-        let pan = c.w / 5;
+        let src_w = (c.w as f32 * (1.0 + c.pan)).ceil() as u32;
+        let pan_px = src_w - c.w;
         let mut scenes: HashMap<u64, image::RgbImage> = HashMap::new();
         let frames = ((c.to_ms - c.from_ms) * c.fps as u64 / 1000) as u32;
         let bar = (c.h - c.content_h) / 2;
@@ -1380,20 +1805,46 @@ mod tests {
             if n >= frames {
                 return None;
             }
-            let t = c.from_ms + n as u64 * 1000 / c.fps as u64;
-            let scene = t / 3000;
-            let img = scenes
-                .entry(scene)
-                .or_insert_with(|| picture(c.seed * 50 + scene as u32, c.w + pan, c.content_h));
-            let shift = ((t % 3000) as f32 / 3000.0 * pan as f32) as u32;
+            let t = c.from_ms + (n + c.ahead) as u64 * 1000 / c.fps as u64;
+            let scene = t / c.scene_ms;
+            let img = scenes.entry(scene).or_insert_with(|| {
+                if c.photos.is_empty() {
+                    picture(c.seed * 50 + scene as u32, src_w, c.content_h)
+                } else {
+                    let file = c.photos[scene as usize % c.photos.len()];
+                    let photo = image::open(file).unwrap().to_rgb8();
+                    image::imageops::resize(
+                        &photo,
+                        src_w,
+                        c.content_h,
+                        image::imageops::FilterType::Triangle,
+                    )
+                }
+            });
+            let shift = (t % c.scene_ms) as f32 / c.scene_ms as f32 * pan_px as f32;
+            let keep = 1.0 - 2.0 * c.crop;
             let mut rgb = vec![0u8; (c.w * c.h * 3) as usize];
             for y in 0..c.content_h {
+                let sy =
+                    ((c.crop + y as f32 / c.content_h as f32 * keep) * c.content_h as f32) as u32;
                 for x in 0..c.w {
                     // A mirrored copy shows at x what the film shows at w - 1 - x.
-                    let sx = if c.mirror { c.w - 1 - x } else { x } + shift;
-                    let px = img.get_pixel(sx.min(c.w + pan - 1), y);
+                    let mx = if c.mirror { c.w - 1 - x } else { x };
+                    let fx = (c.crop + mx as f32 / c.w as f32 * keep) * c.w as f32;
+                    let sx = (fx + shift) as u32;
+                    let mut px = img.get_pixel(sx.min(src_w - 1), sy.min(c.content_h - 1)).0;
+                    if c.tint {
+                        px = [
+                            (px[0] as f32 * 0.75 + 50.0) as u8,
+                            (px[1] as f32 * 0.9 + 10.0) as u8,
+                            (px[2] as f32 * 0.6) as u8,
+                        ];
+                    }
+                    if c.logo && x > c.w * 3 / 4 && y < c.content_h / 5 {
+                        px = [250, 250, 250];
+                    }
                     let d = (((y + bar) * c.w + x) * 3) as usize;
-                    rgb[d..d + 3].copy_from_slice(&px.0);
+                    rgb[d..d + 3].copy_from_slice(&px);
                 }
             }
             Some(rgb)
@@ -1466,8 +1917,11 @@ mod tests {
                     hash: h,
                     mirror: h.rotate_left(17),
                     blank: false,
+                    near: [h; NEAR],
+                    near_mirror: [h.rotate_left(17); NEAR],
                 })
                 .collect(),
+            ai: None,
         }
     }
 
@@ -1488,6 +1942,7 @@ mod tests {
             similarity: 90,
             length_tolerance: 10,
             mirrored: true,
+            ai: false,
         };
         // 20 s, one frame per second; content = one hash per second of film.
         let film = noise(60, 7);
@@ -1525,6 +1980,8 @@ mod tests {
                 .map(|f| FrameSig {
                     hash: f.mirror,
                     mirror: f.hash,
+                    near: f.near_mirror,
+                    near_mirror: f.near,
                     ..*f
                 })
                 .collect(),
@@ -1565,6 +2022,7 @@ mod tests {
             similarity: 90,
             length_tolerance: 100,
             mirrored: true,
+            ai: false,
         };
         let prints: Vec<Fingerprint> = (0..300)
             .map(|i| {
@@ -1649,6 +2107,7 @@ mod tests {
                     similarity: sim,
                     mirrored,
                     cut_at_ms: cut,
+                    by_ai: false,
                 },
             )
         };
@@ -1937,6 +2396,513 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Copies whose frames are a frame or two apart at "the same" time
+    /// (what remuxing to another container often does) still match in fast
+    /// scenes, and other fast films still do not.
+    #[cfg(windows)]
+    #[test]
+    fn fast_copies_a_frame_or_two_apart_match() {
+        let dir = temp("fast");
+        let base = Clip::fast(21, 12);
+        write(&dir.join("race.mp4"), base);
+        write(
+            &dir.join("race-a-frame-later.mp4"),
+            Clip { ahead: 1, ..base },
+        );
+        write(
+            &dir.join("race-two-frames-small.mp4"),
+            Clip {
+                ahead: 2,
+                w: 480,
+                h: 272,
+                content_h: 272,
+                kbps: 1500,
+                ..base
+            },
+        );
+        write(&dir.join("other-race.mp4"), Clip::fast(22, 12));
+        write(&dir.join("third-race.mp4"), Clip::fast(23, 12));
+        let mut cfg = ScanConfig::for_paths(&[&dir]);
+        cfg.min_size = 0;
+        cfg.use_ffmpeg = false;
+        let r = run(&cfg);
+        assert_eq!(
+            group_names(&r),
+            vec![vec![
+                "race-a-frame-later.mp4",
+                "race-two-frames-small.mp4",
+                "race.mp4"
+            ]],
+            "{:?}",
+            r.groups
+        );
+        // How much the neighbouring frames help: the same comparison with
+        // only the sampled frame itself.
+        let p = Progress::new();
+        let print = |name: &str| fingerprint(&dir.join(name), None, None, &p).unwrap();
+        let (a, b) = (print("race.mp4"), print("race-a-frame-later.mp4"));
+        let alone = |f: &Fingerprint| Fingerprint {
+            frames: f
+                .frames
+                .iter()
+                .map(|s| FrameSig {
+                    near: [s.hash; NEAR],
+                    near_mirror: [s.mirror; NEAR],
+                    ..*s
+                })
+                .collect(),
+            ..f.clone()
+        };
+        let (with, without) = (
+            score(&a, &b, 0, false).0,
+            score(&alone(&a), &alone(&b), 0, false).0,
+        );
+        println!("a frame apart: {with}% with neighbours, {without}% without");
+        assert!(with >= 95 && with > without, "{with} / {without}");
+        // Different fast films stay far apart, even at a low setting.
+        let other = print("other-race.mp4");
+        let loose = Rules {
+            similarity: 75,
+            length_tolerance: 10,
+            mirrored: true,
+            ai: false,
+        };
+        let v = compare(&a, &other, &loose);
+        assert!(!matches!(v, Verdict::Same(_)), "{v:?}");
+        println!("other film: {}%", score(&a, &other, 0, false).0);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Runs FFmpeg (only in tests) to make files the Windows writer cannot.
+    fn ffmpeg_make(exe: &Path, args: &[&str]) {
+        let out = std::process::Command::new(exe)
+            .args(["-hide_banner", "-v", "error", "-y"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// MP4 and MKV copies of a fast film, a rotated phone video, and odd
+    /// files (empty, sound only, not a video, 10-bit HEVC, variable frame
+    /// rate). Needs FFmpeg on the PATH to make the files; skipped without.
+    #[cfg(windows)]
+    #[test]
+    fn containers_rotation_and_odd_files() {
+        let Some(exe) = ffmpeg::locate(None) else {
+            println!("FFmpeg is not on the PATH; skipped");
+            return;
+        };
+        let dir = temp("odd");
+        let s = |p: PathBuf| p.to_string_lossy().into_owned();
+        let src = dir.join("source.mp4");
+        write(&src, Clip::fast(31, 10));
+        // Re-encoded with B-frames, then the same stream put in Matroska.
+        let x264 = dir.join("clip x264 é.mp4");
+        ffmpeg_make(
+            &exe,
+            &[
+                "-i",
+                &s(src.clone()),
+                "-c:v",
+                "libx264",
+                "-bf",
+                "3",
+                "-pix_fmt",
+                "yuv420p",
+                &s(x264.clone()),
+            ],
+        );
+        ffmpeg_make(
+            &exe,
+            &[
+                "-i",
+                &s(x264.clone()),
+                "-c",
+                "copy",
+                &s(dir.join("clip x264.mkv")),
+            ],
+        );
+        // Variable frame rate: about a third of the frames left out at random.
+        ffmpeg_make(
+            &exe,
+            &[
+                "-i",
+                &s(src.clone()),
+                "-vf",
+                "select='lt(random(0),0.7)'",
+                "-fps_mode",
+                "vfr",
+                "-c:v",
+                "libx264",
+                &s(dir.join("clip vfr.mp4")),
+            ],
+        );
+        // 10-bit HEVC (Windows reads it only with the HEVC extension).
+        ffmpeg_make(
+            &exe,
+            &[
+                "-i",
+                &s(src.clone()),
+                "-c:v",
+                "libx265",
+                "-pix_fmt",
+                "yuv420p10le",
+                "-x265-params",
+                "log-level=error",
+                &s(dir.join("clip hevc10.mkv")),
+            ],
+        );
+        // A phone video: stored sideways, with a note to turn it; and the
+        // same film turned for real.
+        let phone = dir.join("phone.mp4");
+        write(
+            &phone,
+            Clip {
+                kbps: 4000,
+                pan: 0.0,
+                ..Clip::new(32, 8)
+            },
+        );
+        ffmpeg_make(
+            &exe,
+            &[
+                "-display_rotation",
+                "90",
+                "-i",
+                &s(phone.clone()),
+                "-c",
+                "copy",
+                &s(dir.join("phone rotated.mp4")),
+            ],
+        );
+        ffmpeg_make(
+            &exe,
+            &[
+                "-i",
+                &s(dir.join("phone rotated.mp4")),
+                "-c:v",
+                "libx264",
+                "-crf",
+                "15",
+                &s(dir.join("phone upright.mp4")),
+            ],
+        );
+        fs::remove_file(&phone).unwrap();
+        // Odd files.
+        fs::write(dir.join("empty.mp4"), b"").unwrap();
+        fs::write(dir.join("text.mkv"), b"not a video, only text").unwrap();
+        ffmpeg_make(
+            &exe,
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=duration=5",
+                "-c:a",
+                "aac",
+                &s(dir.join("sound only.mp4")),
+            ],
+        );
+
+        let mut cfg = ScanConfig::for_paths(&[&dir]);
+        cfg.min_size = 0;
+        cfg.use_ffmpeg = true;
+        cfg.ffmpeg_path = Some(exe.clone());
+        // The phone video is a smooth, still picture, where a re-encode moves
+        // the hashes a little more; a sideways or upside-down reading would
+        // be about 55% alike.
+        cfg.video_similarity = 85;
+        let r = run(&cfg);
+        for g in &r.groups {
+            for i in &g.items {
+                println!("  {} {:?}", file_name(&i.file.path), i.detail);
+            }
+        }
+        println!("{:#?}", r.errors);
+        assert_eq!(
+            group_names(&r),
+            vec![
+                vec![
+                    "clip hevc10.mkv",
+                    "clip vfr.mp4",
+                    "clip x264 é.mp4",
+                    "clip x264.mkv",
+                    "source.mp4"
+                ],
+                vec!["phone rotated.mp4", "phone upright.mp4"],
+            ]
+        );
+        // The Matroska copy shows the real frame rate.
+        let mkv = r.groups[0]
+            .items
+            .iter()
+            .find(|i| file_name(&i.file.path) == "clip x264.mkv")
+            .unwrap();
+        assert!(
+            matches!(mkv.detail, Detail::Video { fps_x100: 3000, .. }),
+            "{:?}",
+            mkv.detail
+        );
+        // The rotated video is reported upright.
+        let rotated = r.groups[1]
+            .items
+            .iter()
+            .find(|i| file_name(&i.file.path) == "phone rotated.mp4")
+            .unwrap();
+        assert!(
+            matches!(
+                rotated.detail,
+                Detail::Video {
+                    width: 352,
+                    height: 640,
+                    ..
+                }
+            ),
+            "{:?}",
+            rotated.detail
+        );
+        // The odd files are listed as not read; nothing else is.
+        assert_eq!(r.errors.len(), 3, "{:?}", r.errors);
+        for name in ["empty.mp4", "text.mkv", "sound only.mp4"] {
+            assert!(r.errors.iter().any(|e| e.contains(name)), "{name}");
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A re-edit the frame hashes cannot see (cropped, colour graded, a
+    /// logo) is found with AI matching on, and only then. A stand-in model
+    /// is used; the real one has its own test in `ai`.
+    #[cfg(windows)]
+    #[test]
+    fn ai_matching_finds_re_edits() {
+        let dir = temp("ai");
+        let base = Clip::new(41, 15);
+        write(&dir.join("show.mp4"), base);
+        write(
+            &dir.join("show re-edit.mp4"),
+            Clip {
+                crop: 0.07,
+                tint: true,
+                logo: false,
+                ..base
+            },
+        );
+        write(&dir.join("other show.mp4"), Clip::new(42, 15));
+        write(&dir.join("third show.mp4"), Clip::new(43, 15));
+        let mut cfg = ScanConfig::for_paths(&[&dir]);
+        cfg.min_size = 0;
+        cfg.use_ffmpeg = false;
+        cfg.cache_path = Some(dir.join("app\\hash-cache.bin"));
+        let plain = run(&cfg);
+        assert!(plain.groups.is_empty(), "{:?}", group_names(&plain));
+
+        TEST_MODEL.with(|m| *m.borrow_mut() = Some(std::sync::Arc::new(ai::tests::Mock)));
+        cfg.video_ai = true;
+        let r = run(&cfg);
+        // Cached prints without the model's view are read again.
+        assert_eq!((r.cache_hits, r.files_scanned), (0, 4));
+        assert_eq!(group_names(&r), vec![vec!["show re-edit.mp4", "show.mp4"]]);
+        let edit = r.groups[0]
+            .items
+            .iter()
+            .find(|i| file_name(&i.file.path) == "show re-edit.mp4")
+            .unwrap();
+        assert!(
+            matches!(edit.detail, Detail::Video { by_ai: true, .. }),
+            "{:?}",
+            edit.detail
+        );
+        assert!(difference_hint(edit, &r.groups[0].items[0]).contains("Matched by AI"));
+        // A rescan uses the cache, the model's view included.
+        let again = run(&cfg);
+        assert_eq!((again.cache_hits, again.bytes_read), (4, 0));
+        assert_eq!(group_names(&again), group_names(&r));
+        // Switched off again: the cached views are ignored.
+        cfg.video_ai = false;
+        assert!(run(&cfg).groups.is_empty());
+        TEST_MODEL.with(|m| *m.borrow_mut() = None);
+        // On, but without the files: a note, and the scan still works.
+        cfg.video_ai = true;
+        cfg.ai_dir = Some(dir.join("no-ai-here"));
+        let r = run(&cfg);
+        assert!(r.groups.is_empty());
+        assert!(
+            r.errors
+                .iter()
+                .any(|e| e.contains("AI matching was skipped")),
+            "{:?}",
+            r.errors
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The same with the real model, on request (it must be downloaded):
+    /// `set TWINFORGE_AI_DIR=D:\somewhere` then
+    /// `cargo test --release --lib videos::tests::ai_live -- --ignored --nocapture`.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn ai_live() {
+        let Some(ai_dir) = std::env::var_os("TWINFORGE_AI_DIR").map(PathBuf::from) else {
+            println!("TWINFORGE_AI_DIR is not set; skipped");
+            return;
+        };
+        // Real photos (the ones that come with Windows): the model knows
+        // natural pictures, not generated patterns.
+        const WEB: &str = "C:/Windows/Web/";
+        let photo =
+            |name: &str| -> &'static str { Box::leak(format!("{WEB}{name}").into_boxed_str()) };
+        let film = |names: &[&str]| -> &'static [&'static str] {
+            Box::leak(
+                names
+                    .iter()
+                    .map(|n| photo(n))
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice(),
+            )
+        };
+        let films = [
+            film(&["Screen/img100.jpg", "Screen/img101.jpg"]),
+            film(&["Screen/img102.jpg", "Screen/img103.jpg"]),
+            film(&["Screen/img105.jpg", "Wallpaper/Spotlight/img50.jpg"]),
+            film(&["Wallpaper/ThemeB/img24.jpg", "Wallpaper/ThemeB/img27.jpg"]),
+            film(&["Wallpaper/ThemeB/img25.jpg", "Wallpaper/ThemeC/img31.jpg"]),
+        ];
+        if films
+            .iter()
+            .any(|f| f.iter().any(|p| !Path::new(p).is_file()))
+        {
+            println!("the Windows photos are not there; skipped");
+            return;
+        }
+        let dir = temp("ai-live");
+        let base = Clip {
+            photos: films[0],
+            ..Clip::new(0, 12)
+        };
+        write(&dir.join("show.mp4"), base);
+        write(
+            &dir.join("show re-edit.mp4"),
+            Clip {
+                crop: 0.1,
+                tint: true,
+                logo: true,
+                ..base
+            },
+        );
+        let fast = Clip {
+            photos: films[1],
+            ..Clip::fast(0, 12)
+        };
+        write(&dir.join("race.mp4"), fast);
+        write(
+            &dir.join("race re-edit.mp4"),
+            Clip {
+                crop: 0.1,
+                tint: true,
+                logo: true,
+                ahead: 1,
+                ..fast
+            },
+        );
+        for (k, f) in films[2..].iter().enumerate() {
+            write(
+                &dir.join(format!("other {k}.mp4")),
+                Clip {
+                    photos: f,
+                    ..Clip::new(0, 12)
+                },
+            );
+        }
+        let mut cfg = ScanConfig::for_paths(&[&dir]);
+        cfg.min_size = 0;
+        cfg.use_ffmpeg = false;
+        cfg.video_ai = true;
+        cfg.ai_dir = Some(ai_dir);
+        let started = std::time::Instant::now();
+        let r = run(&cfg);
+        println!(
+            "{:.1} s, errors {:?}",
+            started.elapsed().as_secs_f64(),
+            r.errors
+        );
+        for g in &r.groups {
+            for i in &g.items {
+                println!("  {} {:?}", file_name(&i.file.path), i.detail);
+            }
+        }
+        assert_eq!(
+            group_names(&r),
+            vec![
+                vec!["race re-edit.mp4", "race.mp4"],
+                vec!["show re-edit.mp4", "show.mp4"]
+            ]
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Cancelling stops a scan that is in the middle of a long video quickly.
+    #[cfg(windows)]
+    #[test]
+    fn cancel_is_quick() {
+        let dir = temp("cancel");
+        for k in 0..3 {
+            write(
+                &dir.join(format!("long {k}.mp4")),
+                Clip {
+                    w: 320,
+                    h: 176,
+                    content_h: 176,
+                    kbps: 300,
+                    ..Clip::new(50 + k, 120)
+                },
+            );
+        }
+        let mut cfg = ScanConfig::for_paths(&[&dir]);
+        cfg.min_size = 0;
+        cfg.threads = 1;
+        let p = std::sync::Arc::new(Progress::new());
+        let started = std::time::Instant::now();
+        let scan = {
+            let (cfg, p) = (cfg.clone(), p.clone());
+            std::thread::spawn(move || scan_with(&cfg, &Guard::none(), &p))
+        };
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        p.cancel();
+        let cancelled_at = started.elapsed();
+        let r = scan.join().unwrap();
+        let after = started.elapsed() - cancelled_at;
+        assert!(r.cancelled && r.groups.is_empty());
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        assert!(after.as_secs_f64() < 2.0, "{after:?}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn exact_dates_tell_rewrites_apart() {
+        let dir = temp("dates");
+        let f = dir.join("a.mp4");
+        fs::write(&f, b"0123456789").unwrap();
+        let second = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let file = fs::File::options().write(true).open(&f).unwrap();
+        file.set_modified(second + std::time::Duration::from_millis(100))
+            .unwrap();
+        let first = exact_modified(&f, 0);
+        file.set_modified(second + std::time::Duration::from_millis(700))
+            .unwrap();
+        drop(file);
+        // The same second, the same size: still a different date.
+        assert_ne!(exact_modified(&f, 0), first);
+        assert_eq!(first / 10_000_000, 1_700_000_000);
+        assert_eq!(exact_modified(&dir.join("missing"), 5), 50_000_000);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[cfg(windows)]
     #[test]
     fn thumbnails_and_cancel() {
@@ -1970,7 +2936,19 @@ mod tests {
         for e in fs::read_dir(dir).unwrap().flatten() {
             let path = e.path();
             if is_video(&path) {
-                match fingerprint(&path, exe.as_deref(), &p) {
+                if let Ok(mut s) = Source::open(&path, GRID_SIZE, None) {
+                    let run = s.frames_from(1000, 6, &|| false).unwrap_or_default();
+                    let t: Vec<u64> = run.iter().map(|f| f.time_ms).collect();
+                    let i = s.info();
+                    println!(
+                        "{}: {} x {}, turns {}, frames from 1 s at {t:?}",
+                        file_name(&path),
+                        i.width,
+                        i.height,
+                        i.turns
+                    );
+                }
+                match fingerprint(&path, exe.as_deref(), None, &p) {
                     Ok(f) => prints.push((file_name(&path), f)),
                     Err(e) => println!("{}: {e}", file_name(&path)),
                 }
@@ -1980,6 +2958,7 @@ mod tests {
             similarity: 90,
             length_tolerance: 100,
             mirrored: true,
+            ai: false,
         };
         for (n, f) in &prints {
             let blank = f.frames.iter().filter(|x| x.blank).count();
@@ -2008,6 +2987,7 @@ mod tests {
                             similarity: 0,
                             mirrored: m,
                             offset_ms: 0,
+                            ai: false,
                         };
                         let r = check(
                             &a.1,
@@ -2037,7 +3017,7 @@ mod tests {
         let path = dir.join("a.mp4");
         write(&path, Clip::new(9, 12));
         let p = Progress::new();
-        let by_windows = fingerprint(&path, None, &p).unwrap();
+        let by_windows = fingerprint(&path, None, None, &p).unwrap();
         let info = ffmpeg::probe(&exe, &path).unwrap();
         assert_eq!((info.width, info.height), (640, 352));
         assert!((11_500..=12_500).contains(&info.duration_ms));
@@ -2047,12 +3027,13 @@ mod tests {
             info,
             size: (GRID, GRID),
         };
-        let by_ffmpeg = fingerprint_from(&mut source, &p).unwrap();
+        let by_ffmpeg = fingerprint_from(&mut source, None, &p).unwrap();
         assert_eq!(by_ffmpeg.frames.len(), by_windows.frames.len());
         let rules = Rules {
             similarity: 90,
             length_tolerance: 10,
             mirrored: false,
+            ai: false,
         };
         match compare(&by_windows, &by_ffmpeg, &rules) {
             Verdict::Same(m) => assert!(m.similarity >= 95, "{m:?}"),

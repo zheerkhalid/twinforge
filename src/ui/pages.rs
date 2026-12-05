@@ -199,10 +199,13 @@ fn setting_row(ui: &mut Ui, title: &str, text: &str, control: impl FnOnce(&mut U
         vec2(ui.available_width(), 46.0),
         Layout::left_to_right(Align::Center),
         |ui| {
+            // Room for the control on the right; long texts wrap.
+            let text_width = (ui.available_width() - 230.0).max(200.0);
             ui.vertical(|ui| {
+                ui.set_max_width(text_width);
                 ui.spacing_mut().item_spacing.y = 1.0;
                 ui.label(RichText::new(title).font(regular(14.5)));
-                ui.label(RichText::new(text).size(12.5).color(p.muted));
+                ui.add(egui::Label::new(RichText::new(text).size(12.5).color(p.muted)).wrap());
             });
             ui.with_layout(Layout::right_to_left(Align::Center), control);
         },
@@ -210,6 +213,81 @@ fn setting_row(ui: &mut Ui, title: &str, text: &str, control: impl FnOnce(&mut U
 }
 
 impl App {
+    /// Settings → Videos: optional AI matching and its one-time download.
+    fn ai_settings(&mut self, ui: &mut Ui) {
+        let mb = |bytes: u64| format!("{} MB", (bytes + 500_000) / 1_000_000);
+        let dir = self
+            .settings
+            .scan
+            .ai_dir
+            .clone()
+            .unwrap_or_else(crate::ai::default_dir);
+        let installed = !self.demo && crate::ai::installed(&dir);
+        let on = self.settings.scan.video_ai && installed;
+        setting_row(
+            ui,
+            "Match with AI (optional)",
+            "A picture-recognition model also compares what the frames show, so copies that were colour graded, cropped or given a logo or subtitles are found too. It runs on this PC and needs no internet after a one-time download.",
+            |ui| {
+                if widgets::toggle(ui, on, installed).clicked() {
+                    self.settings.scan.video_ai = !on;
+                }
+            },
+        );
+        let downloading = self
+            .ai_download
+            .as_ref()
+            .map(|d| d.fetch.done.load(std::sync::atomic::Ordering::Relaxed));
+        let text = if let Some(done) = downloading {
+            format!(
+                "Downloading: {} of {}.",
+                mb(done),
+                mb(crate::ai::download_size())
+            )
+        } else if installed {
+            format!(
+                "Downloaded ({} in {}). DINOv2-small by Meta AI (Apache-2.0) and ONNX Runtime by Microsoft (MIT).",
+                mb(crate::ai::installed_size()),
+                dir.to_string_lossy()
+            )
+        } else {
+            format!(
+                "Not downloaded. {} from Hugging Face (DINOv2-small, Apache-2.0) and nuget.org (ONNX Runtime by Microsoft, MIT), checked before use.",
+                mb(crate::ai::download_size())
+            )
+        };
+        setting_row(ui, "AI files", &text, |ui| {
+            if let Some(d) = &self.ai_download {
+                if widgets::ghost_button(ui, "Cancel").clicked() {
+                    d.fetch
+                        .cancel
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                let done = d.fetch.done.load(std::sync::atomic::Ordering::Relaxed);
+                let fraction = done as f32 / crate::ai::download_size().max(1) as f32;
+                widgets::progress_bar(ui, Some(fraction.min(1.0)), 140.0);
+            } else if installed {
+                if widgets::ghost_button(ui, "Remove").clicked() {
+                    match crate::ai::remove(&dir) {
+                        Ok(()) => {
+                            self.settings.scan.video_ai = false;
+                            self.toast("The AI files were removed.", false);
+                        }
+                        Err(e) => self.toast(e, true),
+                    }
+                }
+            } else if widgets::primary_button(
+                ui,
+                &format!("Download {}", mb(crate::ai::download_size())),
+                true,
+            )
+            .clicked()
+            {
+                self.start_ai_download();
+            }
+        });
+    }
+
     // ----------------------------------------------------------------------------------
     // History
     // ----------------------------------------------------------------------------------
@@ -465,9 +543,11 @@ impl App {
     pub(super) fn settings_ui(&mut self, ui: &mut Ui) {
         let p = pal(ui);
         Self::page_header(ui, "Settings", "Saved automatically.", |_| {});
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
+        let mut area = egui::ScrollArea::vertical().auto_shrink([false, false]);
+        if let Some(y) = self.settings_scroll.take() {
+            area = area.vertical_scroll_offset(y);
+        }
+        area.show(ui, |ui| {
                 ui.set_max_width(760.0);
                 widgets::card(ui, |ui| {
                     widgets::section(ui, "Appearance");
@@ -677,6 +757,7 @@ impl App {
                             &self.settings.scan,
                         ));
                     }
+                    self.ai_settings(ui);
                 });
                 ui.add_space(4.0);
                 widgets::card(ui, |ui| {

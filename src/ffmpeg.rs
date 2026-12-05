@@ -27,8 +27,9 @@ pub fn locate(chosen: Option<&Path>) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-/// Runs ffmpeg and returns (stdout, stderr). Ends the process after the time limit.
-fn run(exe: &Path, args: &[String]) -> Result<(Vec<u8>, String), String> {
+/// Runs ffmpeg and returns (stdout, stderr). Ends the process after the time
+/// limit, or as soon as `stop` says so (the scan was cancelled).
+fn run(exe: &Path, args: &[String], stop: &dyn Fn() -> bool) -> Result<(Vec<u8>, String), String> {
     let mut cmd = Command::new(exe);
     cmd.args(args)
         .stdin(Stdio::null())
@@ -71,8 +72,17 @@ fn run(exe: &Path, args: &[String]) -> Result<(Vec<u8>, String), String> {
                 let _ = child.wait();
                 return Err("FFmpeg took too long and was stopped".into());
             }
+            Ok(None) if stop() => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(crate::mf::STOPPED.into());
+            }
             Ok(None) => std::thread::sleep(Duration::from_millis(5)),
-            Err(e) => return Err(format!("FFmpeg failed: {e}")),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("FFmpeg failed: {e}"));
+            }
         }
     }
     let stdout = out_thread.join().unwrap_or_default();
@@ -179,7 +189,7 @@ pub fn probe(exe: &Path, path: &Path) -> Result<VideoInfo, String> {
         "-i".into(),
         path.to_string_lossy().into_owned(),
     ];
-    let (_, err) = run(exe, &args)?;
+    let (_, err) = run(exe, &args, &|| false)?;
     parse_info(&err)
 }
 
@@ -207,26 +217,47 @@ fn frame_args(path: &Path, from_ms: u64, extra: &[String]) -> Vec<String> {
     args
 }
 
-/// One frame at `ms`, scaled to exactly `w` x `h`.
-pub fn frame_at(exe: &Path, path: &Path, ms: u64, w: u32, h: u32) -> Result<Option<Frame>, String> {
+/// Up to `count` frames in a row from `ms` on, scaled to exactly `w` x `h`.
+/// Only the first frame's time is known exactly; the others follow it.
+pub fn frames_at(
+    exe: &Path,
+    path: &Path,
+    ms: u64,
+    count: u32,
+    w: u32,
+    h: u32,
+    stop: &dyn Fn() -> bool,
+) -> Result<Vec<Frame>, String> {
     let extra = vec![
         "-frames:v".to_string(),
-        "1".into(),
+        count.max(1).to_string(),
         "-vf".into(),
         format!("scale={w}:{h}:flags=area"),
     ];
-    let (out, _) = run(exe, &frame_args(path, ms, &extra))?;
+    let (out, _) = run(exe, &frame_args(path, ms, &extra), stop)?;
     let len = (w * h * 3) as usize;
-    Ok((out.len() >= len).then(|| Frame {
-        width: w,
-        height: h,
-        rgb: out[..len].to_vec(),
-        time_ms: ms,
-    }))
+    Ok(out
+        .chunks_exact(len)
+        .take(count.max(1) as usize)
+        .map(|rgb| Frame {
+            width: w,
+            height: h,
+            rgb: rgb.to_vec(),
+            time_ms: ms,
+        })
+        .collect())
+}
+
+/// One frame at `ms`, scaled to exactly `w` x `h`.
+pub fn frame_at(exe: &Path, path: &Path, ms: u64, w: u32, h: u32) -> Result<Option<Frame>, String> {
+    Ok(frames_at(exe, path, ms, 1, w, h, &|| false)?
+        .into_iter()
+        .next())
 }
 
 /// Frames every `step_ms` from `from_ms` to `to_ms`, scaled to `w` x `h`,
 /// in one FFmpeg run.
+#[allow(clippy::too_many_arguments)]
 pub fn frames_between(
     exe: &Path,
     path: &Path,
@@ -235,6 +266,7 @@ pub fn frames_between(
     step_ms: u64,
     w: u32,
     h: u32,
+    stop: &dyn Fn() -> bool,
 ) -> Result<Vec<Frame>, String> {
     let step_ms = step_ms.max(20);
     let extra = vec![
@@ -243,7 +275,7 @@ pub fn frames_between(
         "-vf".into(),
         format!("fps=1000/{step_ms},scale={w}:{h}:flags=area"),
     ];
-    let (out, _) = run(exe, &frame_args(path, from_ms, &extra))?;
+    let (out, _) = run(exe, &frame_args(path, from_ms, &extra), stop)?;
     let len = (w * h * 3) as usize;
     Ok(out
         .chunks_exact(len)
@@ -292,6 +324,39 @@ At least one output file must be specified";
         assert!(parse_info(&nolen).unwrap_err().contains("how long"));
         assert_eq!(clock_ms("01:00:00.25"), Some(3_600_250));
         assert_eq!(secs(61_005), "61.005");
+    }
+
+    /// A cancelled scan ends a running FFmpeg at once (and kills it).
+    #[test]
+    fn stops_on_cancel() {
+        let Some(exe) = locate(None) else {
+            println!("FFmpeg is not on the PATH; skipped");
+            return;
+        };
+        let args: Vec<String> = [
+            "-hide_banner",
+            "-nostdin",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=1280x720:duration=600",
+            "-f",
+            "null",
+            "-",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let started = Instant::now();
+        let r = run(&exe, &args, &|| {
+            started.elapsed() > Duration::from_millis(300)
+        });
+        assert_eq!(r.unwrap_err(), crate::mf::STOPPED);
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     #[test]

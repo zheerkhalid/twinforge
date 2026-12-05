@@ -507,6 +507,24 @@ impl App {
                         }
                     });
                     widgets::checkbox(ui, &mut cfg.video_mirrored, "Also match mirrored copies");
+                    let ai_ready = crate::sys::is_demo()
+                        || crate::ai::installed(
+                            &cfg.ai_dir.clone().unwrap_or_else(crate::ai::default_dir),
+                        );
+                    let mut ai_on = cfg.video_ai && ai_ready;
+                    if widgets::checkbox_enabled(
+                        ui,
+                        &mut ai_on,
+                        "Also match with AI (re-edited copies)",
+                        ai_ready,
+                    )
+                    .changed()
+                    {
+                        cfg.video_ai = ai_on;
+                    }
+                    if !ai_ready {
+                        note(ui, "AI matching finds colour-graded, cropped and re-edited copies. It needs a one-time download: Settings → Videos.");
+                    }
                     note(ui, "Finds the same video at another resolution, quality or format, also with black bars added or removed. \"Also cuts\" finds a shorter part taken from a longer video; that needs more time. Reads MP4, MOV, WMV, AVI, MKV and other types with the video codecs of Windows.");
                     if !crate::sys::is_demo()
                         && cfg.use_ffmpeg

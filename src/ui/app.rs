@@ -87,6 +87,12 @@ pub struct Confirm {
     pub plan: Plan,
 }
 
+/// The one-time download of the AI matching files, running in the background.
+pub struct AiDownload {
+    pub fetch: Arc<crate::ai::Fetch>,
+    pub outcome: Arc<Mutex<Option<Result<(), String>>>>,
+}
+
 pub struct Toast {
     pub text: String,
     pub error: bool,
@@ -118,6 +124,10 @@ pub struct App {
     pub(super) history_open: Option<usize>,
     /// Groups the user hid as "not a match"; left out of every later scan.
     pub(super) ignore: IgnoreList,
+    /// The AI files being downloaded, if they are.
+    pub(super) ai_download: Option<AiDownload>,
+    /// Scroll the settings page here once (screenshots of its lower part).
+    pub(super) settings_scroll: Option<f32>,
 
     pub(super) search: String,
     focus_search: bool,
@@ -250,6 +260,8 @@ impl App {
             about_open: false,
             keys_open: false,
             toasts: Vec::new(),
+            ai_download: None,
+            settings_scroll: None,
             tx,
             rx,
             logo,
@@ -288,6 +300,10 @@ impl App {
                 self.history_open = Some(0);
             }
             "settings" => self.tab = Tab::Settings,
+            "settings-videos" => {
+                self.tab = Tab::Settings;
+                self.settings_scroll = Some(560.0);
+            }
             "about" => self.about_open = true,
             "keys" => self.keys_open = true,
             "setup" => {
@@ -385,6 +401,62 @@ impl App {
             if self.demo {
                 self.running = None;
             }
+        }
+    }
+
+    /// Starts downloading the AI matching files (model and runtime).
+    pub(super) fn start_ai_download(&mut self) {
+        if self.demo {
+            self.toast("Demo mode: nothing is downloaded.", false);
+            return;
+        }
+        if self.ai_download.is_some() {
+            return;
+        }
+        let fetch = Arc::new(crate::ai::Fetch::default());
+        let outcome = Arc::new(Mutex::new(None));
+        let dir = self
+            .settings
+            .scan
+            .ai_dir
+            .clone()
+            .unwrap_or_else(crate::ai::default_dir);
+        {
+            let (fetch, outcome) = (fetch.clone(), outcome.clone());
+            std::thread::spawn(move || {
+                let r = crate::ai::install(&dir, &fetch);
+                if let Ok(mut o) = outcome.lock() {
+                    *o = Some(r);
+                }
+            });
+        }
+        self.ai_download = Some(AiDownload { fetch, outcome });
+    }
+
+    /// Picks up the end of the AI download.
+    fn finish_ai_download(&mut self) {
+        let done = self
+            .ai_download
+            .as_ref()
+            .and_then(|d| d.outcome.lock().ok().and_then(|mut o| o.take()));
+        let Some(result) = done else { return };
+        let cancelled = self
+            .ai_download
+            .as_ref()
+            .map(|d| d.fetch.cancel.load(std::sync::atomic::Ordering::Relaxed))
+            .unwrap_or(false);
+        self.ai_download = None;
+        match result {
+            Ok(()) => {
+                self.settings.scan.video_ai = true;
+                self.persist_settings();
+                self.toast(
+                    "AI matching is ready. It runs on this PC, without the internet.",
+                    false,
+                );
+            }
+            Err(_) if cancelled => self.toast("The download was cancelled.", false),
+            Err(e) => self.toast(format!("The AI files could not be downloaded: {e}"), true),
         }
     }
 
@@ -1233,9 +1305,10 @@ impl eframe::App for App {
         self.handle_keys(ctx);
         self.handle_screenshot(ctx);
         self.autopilot(ctx);
-        if self.running.is_some() || self.job.is_some() {
+        if self.running.is_some() || self.job.is_some() || self.ai_download.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
+        self.finish_ai_download();
 
         self.header(ctx);
         self.rail(ctx);

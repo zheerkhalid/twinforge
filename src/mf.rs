@@ -11,6 +11,9 @@
 #[cfg(not(windows))]
 use std::path::Path;
 
+/// The error of a read that was stopped on purpose (cancel or time limit).
+pub const STOPPED: &str = "stopped";
+
 /// What is known about a video stream before any frame is decoded.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct VideoInfo {
@@ -22,7 +25,8 @@ pub struct VideoInfo {
     pub fps_x100: u32,
     /// Short codec name, empty when unknown.
     pub codec: String,
-    /// Clockwise quarter turns needed to show the frames upright (0..=3).
+    /// Clockwise quarter turns the file asks for to show it upright (0..=3);
+    /// Windows and FFmpeg hand out the frames already turned.
     pub turns: u8,
 }
 
@@ -98,10 +102,12 @@ pub fn codec_name(fourcc: [u8; 4]) -> String {
 
 #[cfg(windows)]
 mod imp {
+    use super::STOPPED;
     use super::{codec_name, Frame, VideoInfo};
     use std::os::windows::ffi::OsStrExt;
     use std::path::Path;
     use std::sync::Once;
+    use windows::core::Interface;
     use windows::core::{GUID, PCWSTR, PROPVARIANT};
     use windows::Win32::Media::MediaFoundation::*;
     use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
@@ -216,9 +222,12 @@ mod imp {
                     .ok()
                     .and_then(|v| u64::try_from(&v).ok())
                     .unwrap_or(0);
+                // The video processor turns rotated (phone) videos upright
+                // itself, so the frames are asked for in the upright shape.
+                let (shown_w, shown_h) = if turns % 2 == 1 { (sh, sw) } else { (sw, sh) };
                 let (want_w, want_h) = match exact {
                     Some((w, h)) => (w.max(2), h.max(2)),
-                    None => crate::wic::fit(sw, sh, max_side.max(16)),
+                    None => crate::wic::fit(shown_w, shown_h, max_side.max(16)),
                 };
                 // RGB32 rows must be whole; even sizes keep every converter happy.
                 let (want_w, want_h) = ((want_w + 1) & !1, (want_h + 1) & !1);
@@ -254,6 +263,20 @@ mod imp {
                             )
                         })?;
                 }
+                // The video processor converts the frame rate to the one the
+                // file states. Matroska files often state half the real rate,
+                // and every other frame would be dropped: switch that off.
+                if let Ok(ex) = reader.cast::<IMFSourceReaderEx>() {
+                    for i in 0..8 {
+                        let mut t: Option<IMFTransform> = None;
+                        if ex.GetTransformForStream(VIDEO, i, None, &mut t).is_err() {
+                            break;
+                        }
+                        if let Some(a) = t.and_then(|t| t.GetAttributes().ok()) {
+                            let _ = a.SetUINT32(&MF_XVP_DISABLE_FRC, 1);
+                        }
+                    }
+                }
                 let current = reader.GetCurrentMediaType(VIDEO).map_err(fail)?;
                 let size = current.GetUINT64(&MF_MT_FRAME_SIZE).unwrap_or(0);
                 let (out_w, out_h) = ((size >> 32) as u32, size as u32);
@@ -264,7 +287,7 @@ mod imp {
                     .GetUINT32(&MF_MT_DEFAULT_STRIDE)
                     .map(|s| s as i32)
                     .unwrap_or((out_w * 4) as i32);
-                let (width, height) = if turns % 2 == 1 { (sh, sw) } else { (sw, sh) };
+                let (width, height) = (shown_w, shown_h);
                 Ok(Reader {
                     reader,
                     info: VideoInfo {
@@ -298,7 +321,7 @@ mod imp {
         }
 
         /// Reads the next frame; `Ok(None)` at the end of the video.
-        fn next(&mut self) -> Result<Option<Frame>, String> {
+        pub fn next_frame(&mut self) -> Result<Option<Frame>, String> {
             if self.ended {
                 return Ok(None);
             }
@@ -363,7 +386,8 @@ mod imp {
                         self.ended = true;
                     }
                     return match frame {
-                        Some(f) => Ok(Some(f.turned(self.info.turns))),
+                        // Already upright (see `open`).
+                        Some(f) => Ok(Some(f)),
                         None => Err("a frame of this video has an unexpected layout".into()),
                     };
                 }
@@ -374,6 +398,16 @@ mod imp {
         /// The first frame at or after `ms`, or the last frame when the
         /// video ends earlier. `None` when nothing could be decoded there.
         pub fn frame_at(&mut self, ms: u64) -> Result<Option<Frame>, String> {
+            self.frame_at_until(ms, &|| false)
+        }
+
+        /// [`Reader::frame_at`] that gives up (with an error) as soon as
+        /// `stop` says so: on cancel, or when a file takes far too long.
+        pub fn frame_at_until(
+            &mut self,
+            ms: u64,
+            stop: &dyn Fn() -> bool,
+        ) -> Result<Option<Frame>, String> {
             let target = ms as i64 * 10_000;
             let close_ahead = matches!(self.last, Some(t) if t < target && ((target - t) / 10_000) as u64 <= READ_ON_MS);
             if !close_ahead {
@@ -394,8 +428,11 @@ mod imp {
                 200_000
             };
             let mut previous: Option<Frame> = None;
-            for _ in 0..MAX_FORWARD {
-                match self.next()? {
+            for n in 0..MAX_FORWARD {
+                if n % 8 == 7 && stop() {
+                    return Err(STOPPED.into());
+                }
+                match self.next_frame()? {
                     None => return Ok(previous),
                     Some(f) => {
                         if f.time_ms as i64 * 10_000 + half >= target {
@@ -514,6 +551,16 @@ impl Reader {
         Err("videos need Windows".into())
     }
     pub fn frame_at(&mut self, _: u64) -> Result<Option<Frame>, String> {
+        Ok(None)
+    }
+    pub fn next_frame(&mut self) -> Result<Option<Frame>, String> {
+        Ok(None)
+    }
+    pub fn frame_at_until(
+        &mut self,
+        _: u64,
+        _: &dyn Fn() -> bool,
+    ) -> Result<Option<Frame>, String> {
         Ok(None)
     }
 }

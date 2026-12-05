@@ -2150,6 +2150,7 @@ impl ResultsState {
                 codec,
                 mirrored,
                 cut_at_ms,
+                by_ai,
                 ..
             } => {
                 facts.push(format!("{width} x {height}"));
@@ -2168,6 +2169,9 @@ impl ResultsState {
                 }
                 if let Some(at) = cut_at_ms {
                     facts.push(format!("A part, from {}", videos::fmt_clock(*at)));
+                }
+                if *by_ai {
+                    facts.push("Matched by AI".into());
                 }
             }
             Detail::Shortcut { target } => facts.push(format!("Points to {target} (missing)")),
@@ -2312,6 +2316,7 @@ fn detail_lines(item: &Item) -> (String, String) {
             similarity,
             mirrored,
             cut_at_ms,
+            by_ai,
             ..
         } => {
             let top = format!("{width} x {height} · {}", videos::fmt_clock(*duration_ms));
@@ -2322,6 +2327,9 @@ fn detail_lines(item: &Item) -> (String, String) {
             }
             if cut_at_ms.is_some() {
                 bottom.push("a part".into());
+            }
+            if *by_ai {
+                bottom.push("AI".into());
             }
             if bottom.len() == 1 && !codec.is_empty() {
                 bottom.push(codec.clone());

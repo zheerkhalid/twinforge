@@ -14,7 +14,7 @@ Kurdish, Arabic, Persian and Hebrew file names are shown the way File Explorer s
   <img alt="Platform" src="https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6?style=for-the-badge&logo=windows11&logoColor=white" />
   <img alt="Rust" src="https://img.shields.io/badge/Rust-stable-B7410E?style=for-the-badge&logo=rust&logoColor=white" />
   <img alt="License" src="https://img.shields.io/badge/License-MIT-FF8A1F?style=for-the-badge" />
-  <img alt="EXE size" src="https://img.shields.io/badge/EXE-7.3%20MB-F0502D?style=for-the-badge" />
+  <img alt="EXE size" src="https://img.shields.io/badge/EXE-7.5%20MB-F0502D?style=for-the-badge" />
 </p>
 
 <p>
@@ -23,7 +23,7 @@ Kurdish, Arabic, Persian and Hebrew file names are shown the way File Explorer s
   <img alt="Recycle Bin" src="https://img.shields.io/badge/deletes%20to-Recycle%20Bin-10C98F?style=flat-square" />
   <img alt="Setup and portable" src="https://img.shields.io/badge/setup%20%2B%20portable-no%20runtimes-10C98F?style=flat-square" />
   <img alt="No telemetry" src="https://img.shields.io/badge/telemetry-none-10C98F?style=flat-square" />
-  <img alt="Tests" src="https://img.shields.io/badge/tests-150%20passing-10C98F?style=flat-square" />
+  <img alt="Tests" src="https://img.shields.io/badge/tests-161%20passing-10C98F?style=flat-square" />
   <img alt="Made by Zheer Khalid" src="https://img.shields.io/badge/made%20by-Zheer%20Khalid-FF5A4E?style=flat-square" />
 </p>
 
@@ -77,6 +77,19 @@ Kurdish, Arabic, Persian and Hebrew file names are shown the way File Explorer s
 - Uses an FFmpeg you already have, if you want, for WebM, FLV and other types; TwinForge does not ship it
 - Shows resolution, length, codec, frame rate and bitrate side by side, with a preview frame and a plain-language difference hint
 - Keep the best picture quality or the longest; remembers videos it has read, so rescans are fast
+- Copies in other containers (MP4 and MKV of the same film) match even in fast action scenes, and phone videos recorded sideways are read upright
+- **Optional AI matching:** also finds copies that were colour graded, cropped, or given a logo or subtitles (see below)
+
+</td>
+</tr>
+<tr>
+<td colspan="2" valign="top">
+
+### 🤖 Optional AI matching for videos
+- Off until you switch it on in *Settings → Videos*; TwinForge works fully without it
+- A one-time download of **29 MB** (37 MB on disk): the image model **DINOv2-small** by Meta AI (Apache-2.0, the quantized ONNX export from Hugging Face) and **ONNX Runtime** 1.22 by Microsoft (MIT, from nuget.org); both are checked against a fixed SHA-256 before they are kept
+- Runs on the processor, **fully offline** after the download; no picture or file name ever leaves the PC. *Remove* deletes the files again
+- The model compares what the frames show, lined up in time like the frame hashes, as an extra signal with its own threshold; matches are marked "AI" and say so in the compare panel. What it saw is cached with the other video fingerprints
 
 </td>
 </tr>
@@ -140,7 +153,7 @@ Kurdish, Arabic, Persian and Hebrew file names are shown the way File Explorer s
 </tr>
 <tr>
 <td width="50%" align="center"><b>Large compare window</b><br><img src="docs/screenshots/compare-large.png" alt="Large compare window" /></td>
-<td width="50%" align="center"><b>Settings</b><br><img src="docs/screenshots/settings.png" alt="Settings" /></td>
+<td width="50%" align="center"><b>Settings: videos and AI matching</b><br><img src="docs/screenshots/settings-videos.png" alt="Settings for videos and AI matching" /></td>
 </tr>
 <tr>
 <td width="50%" align="center"><b>Similar music</b><br><img src="docs/screenshots/similar-music.png" alt="Similar music" /></td>
@@ -166,7 +179,7 @@ Get it from the [**latest release**](https://github.com/zheerkhalid/twinforge/re
 |---|---|
 | `TwinForge-Setup.exe` | Per-user installer with shortcuts and an uninstaller |
 | `TwinForge-x.y.z-portable-x64.zip` | Portable: unzip and run |
-| `TwinForge.exe` | The bare 7.3 MB EXE |
+| `TwinForge.exe` | The bare 7.5 MB EXE |
 
 ## 🛡️ Safety
 
@@ -183,7 +196,9 @@ A duplicate finder deletes files, so the engine itself refuses unsafe actions, n
 
 - Similar-picture matching can produce false matches, especially at lower similarity settings. Look at the compare view before removing.
 - Similar music compares tags only; there is no audio fingerprinting.
-- Similar videos compares pictures, not sound: two different recordings of the same song, or a video whose speed was changed, are not found. A copy with a strong colour grade or heavy cropping may be missed, and at low similarity settings videos with similar scenes (black slides, a fixed camera) can be matched wrongly. Look at the compare view before removing.
+- Similar videos compares pictures, not sound: two different recordings of the same song, or a video whose speed was changed, are not found. Without AI matching, a copy with a strong colour grade or heavy cropping may be missed; at low similarity settings videos with similar scenes (black slides, a fixed camera) can be matched wrongly. Look at the compare view before removing.
+- AI matching looks at what a picture shows, so it can also pair two different videos of one place or one style (for example two photos from the same wallpaper series reached 0.9 in testing, close to its 0.85 threshold). Its matches are marked "AI" and come with "watch both". It reads 48 frames per video with a model on the processor, so a first scan with it takes longer.
+- Smart selection never keeps a part (cut) of a video in place of the full video: whatever the rule, and also when the part is in a reference folder, the full-length copy stays.
 - Videos are read with the codecs of Windows. HEVC needs the HEVC Video Extensions from the Microsoft Store, AV1 and VP9 need their extensions too; without them those videos are listed as "not read", unless FFmpeg is on the PC. Decoding runs on the processor, not the graphics card: a first scan of many long videos takes a while (later scans use the cache).
 - "Also cuts" finds a part when it is at least a few seconds long and mostly not black. A video that is a mix of several others is not taken apart.
 - HEIC, AVIF, JPEG XL and camera RAW pictures are read with the codecs of Windows. Some need a free extension from the Microsoft Store (HEIF Image Extensions, AV1 Video Extension, Raw Image Extension); without it those files are listed as "not read". This path is tested with the codecs every Windows has; it was not tried on real HEIC or RAW files.
@@ -215,6 +230,7 @@ src/
   dupes.rs / hashing.rs / cache.rs   exact duplicates
   phash.rs / images.rs               similar pictures
   videos.rs / mf.rs / ffmpeg.rs      similar videos (Windows Media Foundation, optional FFmpeg)
+  ai.rs / net.rs                     optional AI matching (DINOv2-small via ONNX Runtime) and its download
   music.rs / fuzzy.rs                similar music
   finders.rs                         the clean-up finders
   select.rs                          keep-rules

@@ -26,6 +26,8 @@ pub const USAGE: &str = "TwinForge: finds duplicate files, similar pictures and 
         --no-mirror                  videos: do not match mirrored copies
         --ffmpeg <file>|off          videos: an ffmpeg.exe you have for types Windows cannot
                                      open (default: one on the PATH, if any)
+        --ai                         videos: also match with AI (re-edited copies); the AI
+                                     files must have been downloaded in Settings first
         --hash blake3|xxh3           for duplicates (default blake3)
         --verify                     also compare duplicates byte by byte
         --keep <rule>                mark what a rule would remove: newest, oldest, largest,
@@ -143,6 +145,7 @@ pub fn parse_scan(args: &[String]) -> Result<ScanRequest, String> {
                 };
             }
             "--no-mirror" => req.cfg.video_mirrored = false,
+            "--ai" => req.cfg.video_ai = true,
             "--ffmpeg" => {
                 let v = value(&mut i, a)?;
                 if v == "off" {
@@ -404,6 +407,7 @@ mod tests {
             "--no-mirror",
             "--ffmpeg",
             "off",
+            "--ai",
             "--keep",
             "best-video",
         ]))
@@ -411,7 +415,7 @@ mod tests {
         assert_eq!(req.finder, Finder::SimilarVideos);
         assert_eq!(req.cfg.video_similarity, 80);
         assert_eq!(req.cfg.video_length_tolerance, 100);
-        assert!(!req.cfg.video_mirrored && !req.cfg.use_ffmpeg);
+        assert!(!req.cfg.video_mirrored && !req.cfg.use_ffmpeg && req.cfg.video_ai);
         assert_eq!(req.keep, Some(Rule::KeepBestVideo));
         let req = parse_scan(&args(&[
             "--scan",

@@ -2,7 +2,7 @@
 ; Setup and the uninstaller never touch the files TwinForge was used on.
 
 #ifndef AppVersion
-  #define AppVersion "1.2.0"
+  #define AppVersion "1.3.0"
 #endif
 ; Where cargo put the build (scripts\package.ps1 passes CARGO_TARGET_DIR).
 #ifndef TargetDir

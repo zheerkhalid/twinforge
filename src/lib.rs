@@ -8,11 +8,13 @@
 //! * `hashing`, `cache`, `dupes`, `finders`: exact duplicates and the small finders
 //! * `phash`, `images`, `fuzzy`, `music`: similar pictures and similar music
 //! * `videos`, `mf`, `ffmpeg`: similar videos (frames through Windows Media Foundation, or an FFmpeg the user has)
+//! * `ai`, `net`: optional AI matching for videos (a model the user chose to download)
 //! * `select`: smart selection rules; `actions`, `history`: the guarded action engine and its undo log
 //! * `wic`: HEIC, AVIF and camera RAW through the Windows codecs; `ignore`: groups marked "not a match"
 //! * `engine`: runs a finder; `export`, `cli`, `selftest`, `demo`
 //! * `ui`: the window
 pub mod actions;
+pub mod ai;
 pub mod cache;
 pub mod cli;
 pub mod demo;
@@ -30,6 +32,7 @@ pub mod lnk;
 pub mod mf;
 pub mod model;
 pub mod music;
+pub mod net;
 pub mod phash;
 pub mod select;
 pub mod selftest;

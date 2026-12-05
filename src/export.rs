@@ -22,6 +22,7 @@ fn detail_text(d: &Detail) -> String {
             similarity,
             mirrored,
             cut_at_ms,
+            by_ai,
         } => {
             let mut parts = vec![
                 format!("{width} x {height}"),
@@ -37,6 +38,9 @@ fn detail_text(d: &Detail) -> String {
                 parts.push(crate::videos::fmt_bitrate(*bitrate_kbps));
             }
             parts.push(format!("{similarity}% similar"));
+            if *by_ai {
+                parts.push("matched by AI".into());
+            }
             if *mirrored {
                 parts.push("mirrored".into());
             }

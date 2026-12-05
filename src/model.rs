@@ -157,6 +157,8 @@ pub enum Detail {
         /// This video is a shorter cut of the group's leader that starts this
         /// many milliseconds into it (`None` = the whole video matches).
         cut_at_ms: Option<u64>,
+        /// Matched by the AI model, not by the frame hashes.
+        by_ai: bool,
     },
     /// A music track. Empty text and zeros mean "not recorded in the file".
     Audio {
@@ -488,6 +490,11 @@ pub struct ScanConfig {
     pub use_ffmpeg: bool,
     /// Where ffmpeg.exe is; `None` = look for it on the PATH.
     pub ffmpeg_path: Option<PathBuf>,
+    /// Also compare what an AI model sees in the frames (only when its
+    /// files were downloaded; see `crate::ai`).
+    pub video_ai: bool,
+    /// Where the AI files are; `None` = the `ai` folder next to the settings.
+    pub ai_dir: Option<PathBuf>,
 
     // Similar music
     pub music: MusicMatch,
@@ -528,6 +535,8 @@ impl Default for ScanConfig {
             video_mirrored: true,
             use_ffmpeg: true,
             ffmpeg_path: None,
+            video_ai: false,
+            ai_dir: None,
             music: MusicMatch::default(),
             name_ignore_extension: false,
             big_count: 100,

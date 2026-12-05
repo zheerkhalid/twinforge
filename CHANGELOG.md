@@ -3,6 +3,29 @@
 All notable changes to TwinForge are listed here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the version numbers follow [Semantic Versioning](https://semver.org/).
 
+## [1.3.0] - 2026-12-05
+
+### Added
+
+- **AI matching for similar videos (optional).** A picture-recognition model also compares what the frames show, so copies that were colour graded, cropped, or given a logo or subtitles are found too. It is an extra signal next to the frame hashes, lined up in time the same way, with its own threshold; its matches are marked "AI" and the compare panel says so.
+  - Off until it is switched on in *Settings → Videos* (or *Also match with AI* in the scan options, or `--ai` on the command line).
+  - Nothing AI ships with TwinForge. The first time, *Download* fetches 29 MB: the DINOv2-small model by Meta AI (Apache-2.0, quantized ONNX export from Hugging Face) and ONNX Runtime 1.22 by Microsoft (MIT, only the one DLL out of the official nuget.org package). Size and progress are shown, the download can be cancelled, and each file is checked against a fixed SHA-256 before it is kept in `%LOCALAPPDATA%\TwinForge\ai`. *Remove* deletes them.
+  - After that it runs on the processor, fully offline. What the model saw is cached with the other video fingerprints.
+
+### Changed
+
+- Every sampled frame is now compared together with the two frames after it, so copies whose frames are a frame or two apart at "the same" moment (a common result of putting a film in another container) match in fast scenes too. In a test with fast camera moves, a copy one frame apart went from 80% to 100% alike.
+- Smart selection never keeps a part of a video in place of the full video. Before, *Keep the best picture quality* (the automatic choice for videos), *Newest*, *Largest* and the other rules could keep a sharper or newer cut and select the full-length video for removal; a cut in a reference folder did the same. Now the full-length copy always stays.
+- Reading a video stops after 3 minutes (a damaged file, or a key frame only every few minutes); it is listed as not read instead of holding up the scan.
+- The video cache has a new format, so videos are read once more after the update. It also notices a file that was rewritten within the same second with the same size.
+- When there are more possible matches than can be checked frame by frame, the most promising ones are checked first.
+
+### Fixed
+
+- **MKV copies of MP4 videos were missed in fast scenes.** Windows reports half the real frame rate for many Matroska files, and its video processor then dropped every other frame. That is switched off now: an MP4 and an MKV of the same fast film went from 80% alike (not found) to 100%, and the list shows the real frame rate.
+- **Phone videos recorded sideways did not match an upright copy.** Windows already turns such videos upright, and TwinForge turned them once more. A rotated video and its upright copy went from 55% to the same match as any re-encode.
+- Cancelling a scan now also ends a running FFmpeg at once (it could keep going for up to 30 seconds per worker), and a long seek inside a video stops on cancel.
+
 ## [1.2.0] - 2026-12-05
 
 ### Added

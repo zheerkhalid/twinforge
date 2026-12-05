@@ -1,6 +1,6 @@
 [package]
 name = "twinforge"
-version = "1.2.0"
+version = "1.3.0"
 edition = "2021"
 description = "A safe, fast finder for duplicate files, similar pictures and other clutter on Windows"
 authors = ["Zheer Khalid (https://zheer.dev)"]
@@ -29,6 +29,12 @@ blake3 = "1"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 # Audio tag reading (ID3, Vorbis comments, MP4 atoms, ...).
 lofty = "0.22"
+# Optional AI matching: ONNX Runtime, loaded at run time from a copy the user
+# chose to download (nothing AI is bundled).
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["load-dynamic", "api-22"] }
+# Checking downloads, and unpacking the runtime from its package.
+sha2 = "0.10"
+miniz_oxide = "0.8"
 
 [dependencies.windows]
 version = "0.58"
@@ -37,6 +43,7 @@ features = [
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Imaging",
     "Win32_Media_MediaFoundation",
+    "Win32_Networking_WinHttp",
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",

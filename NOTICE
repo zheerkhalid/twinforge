@@ -16,6 +16,9 @@ Rust crates
     rfd           system file dialogs           MIT
     serde, serde_json                           MIT OR Apache-2.0
     windows       Windows API bindings          MIT OR Apache-2.0
+    ort           ONNX Runtime bindings         MIT OR Apache-2.0
+    sha2          download checksums            MIT OR Apache-2.0
+    miniz_oxide   unpacking the runtime         MIT OR Zlib OR Apache-2.0
     tiny-skia, embed-resource (build only)      BSD-3-Clause, MIT OR Apache-2.0 OR Zlib
 
   Each crate, and the crates they depend on, is used under its own licence;
@@ -35,4 +38,22 @@ Fonts
   TwinForge loads the Segoe UI and Segoe MDL2 Assets fonts that are installed
   with Windows at run time. They are not distributed with TwinForge.
 
-TwinForge works entirely on this PC. It contacts no online service.
+AI matching (optional, not included)
+  Nothing AI is distributed with TwinForge. When the user switches on AI
+  matching in Settings and asks for the download, TwinForge fetches two
+  files into %LOCALAPPDATA%\TwinForge\ai and checks each against a fixed
+  SHA-256:
+
+    DINOv2-small image model, quantized ONNX export
+      Model: Meta AI (facebook/dinov2-small), Apache License 2.0
+      ONNX export: Xenova/dinov2-small on Hugging Face (same licence)
+      https://huggingface.co/Xenova/dinov2-small
+    ONNX Runtime 1.22.0 (onnxruntime.dll, Windows x64)
+      Microsoft Corporation, MIT License
+      Taken from the official Microsoft.ML.OnnxRuntime package on nuget.org
+      https://www.nuget.org/packages/Microsoft.ML.OnnxRuntime/1.22.0
+
+  Each is used under its own licence. "Remove" in Settings deletes them.
+
+TwinForge works entirely on this PC. It contacts no online service, except
+for that one download when the user asks for it.
