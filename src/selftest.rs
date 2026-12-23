@@ -411,7 +411,7 @@ fn run_in(base: &Path, recycle: bool) -> Result<Vec<String>, String> {
     )?;
     let mut entry = Entry::from_report(&report);
     history::save(&app, &entry)?;
-    let undo = history::undo_moves(&app, &mut entry, &guard)?;
+    let undo = history::undo_moves(&app, &mut entry, &guard, &Progress::new())?;
     ensure(
         undo.restored == 1 && moved_from.exists(),
         "undo moved it back",

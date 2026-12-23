@@ -1,9 +1,13 @@
 //! User settings, stored as JSON in `%LOCALAPPDATA%\TwinForge\settings.json`.
 
 use crate::model::{ActionKind, ScanConfig};
+use crate::store::{self, Loaded};
 use crate::sys::guard_write;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+
+/// The name of the settings file.
+pub const FILE: &str = "settings.json";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ThemeChoice {
@@ -44,17 +48,19 @@ impl Default for Settings {
 
 impl Settings {
     pub fn load(app_dir: &Path) -> Settings {
-        std::fs::read_to_string(app_dir.join("settings.json"))
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default()
+        Settings::load_checked(app_dir).0
+    }
+
+    /// Loads the settings and says what was wrong with the file.
+    pub fn load_checked(app_dir: &Path) -> (Settings, Loaded) {
+        store::load(&app_dir.join(FILE))
     }
 
     pub fn save(&self, app_dir: &Path) -> Result<(), String> {
         guard_write()?;
         std::fs::create_dir_all(app_dir).map_err(|e| e.to_string())?;
         let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        std::fs::write(app_dir.join("settings.json"), json)
+        store::write(&app_dir.join(FILE), &json)
             .map_err(|e| format!("Could not save settings: {e}"))
     }
 

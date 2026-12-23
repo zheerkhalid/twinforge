@@ -1,6 +1,6 @@
 [package]
 name = "twinforge"
-version = "1.3.1"
+version = "1.3.2"
 edition = "2021"
 description = "A safe, fast finder for duplicate files, similar pictures and other clutter on Windows"
 authors = ["Zheer Khalid (https://zheer.dev)"]
@@ -36,10 +36,15 @@ ort = { version = "=2.0.0-rc.15", default-features = false, features = ["load-dy
 sha2 = "0.10"
 miniz_oxide = "0.8"
 
+# The `implement` macro of the crate below names this one.
+windows-core = "0.58"
+
 [dependencies.windows]
 version = "0.58"
 features = [
+    "implement",
     "Win32_Foundation",
+    "Win32_Globalization",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Imaging",
     "Win32_Media_MediaFoundation",

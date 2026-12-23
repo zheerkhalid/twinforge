@@ -253,12 +253,14 @@ impl Run<'_> {
             return Vec::new();
         }
         // The first name in path order stands for the file; a file whose
-        // identity cannot be read counts as a file of its own.
+        // identity cannot be read counts as a file of its own. Two paths with
+        // one identity are one file even when it has a single name: a folder
+        // can be reached twice (a mapped or substituted drive, a share).
         let mut seen: HashSet<(u32, u64)> = HashSet::new();
         let mut classes: HashMap<u64, Vec<usize>> = HashMap::new();
         for (n, &i) in candidates.iter().enumerate() {
             if let Some(id) = ids[n] {
-                if id.links > 1 && !seen.insert((id.volume, id.index)) {
+                if id.index != 0 && !seen.insert((id.volume, id.index)) {
                     continue;
                 }
             }

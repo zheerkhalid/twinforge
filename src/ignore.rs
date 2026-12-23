@@ -9,11 +9,15 @@
 //! Hiding never touches a file; it only changes what is listed.
 
 use crate::model::{Finder, Group, ScanResult};
+use crate::store::{self, Loaded};
 use crate::sys::guard_write;
 use crate::util::norm_path;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+
+/// The name of the file the list is kept in.
+pub const FILE: &str = "ignore.json";
 
 /// The list never grows beyond this; the oldest entries make room.
 pub const MAX_ENTRIES: usize = 5000;
@@ -42,19 +46,26 @@ fn keys<P: AsRef<Path>>(paths: &[P]) -> Vec<String> {
 }
 
 impl IgnoreList {
-    /// Reads the list; a missing or damaged file gives an empty list.
+    /// Reads the list; a missing file gives an empty list.
     pub fn load(app_dir: &Path) -> IgnoreList {
-        std::fs::read_to_string(app_dir.join("ignore.json"))
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default()
+        IgnoreList::load_checked(app_dir).0
+    }
+
+    /// Reads the list and says what was wrong with the file. Of a damaged
+    /// file, every group that still makes sense is kept.
+    pub fn load_checked(app_dir: &Path) -> (IgnoreList, Loaded) {
+        let (mut list, loaded): (IgnoreList, Loaded) = store::load(&app_dir.join(FILE));
+        for e in &mut list.entries {
+            e.paths.sort(); // looked up by binary search
+        }
+        (list, loaded)
     }
 
     pub fn save(&self, app_dir: &Path) -> Result<(), String> {
         guard_write()?;
         std::fs::create_dir_all(app_dir).map_err(|e| e.to_string())?;
         let json = serde_json::to_string(self).map_err(|e| e.to_string())?;
-        std::fs::write(app_dir.join("ignore.json"), json)
+        store::write(&app_dir.join(FILE), &json)
             .map_err(|e| format!("Could not save the ignore list: {e}"))
     }
 
@@ -219,7 +230,22 @@ mod tests {
         cleared.clear();
         assert!(cleared.is_empty());
         std::fs::write(dir.join("ignore.json"), "not json").unwrap();
-        assert!(IgnoreList::load(&dir).is_empty());
+        assert_eq!(
+            IgnoreList::load_checked(&dir),
+            (IgnoreList::default(), Loaded::Damaged)
+        );
+        // One damaged entry does not take the others with it.
+        std::fs::write(
+            dir.join("ignore.json"),
+            r#"{"entries":[{"finder":7},{"finder":"duplicates","paths":["x:\\b\\1.bin","x:\\a\\1.bin"]}]}"#,
+        )
+        .unwrap();
+        let (kept, state) = IgnoreList::load_checked(&dir);
+        assert_eq!((kept.len(), state), (1, Loaded::Damaged));
+        assert!(kept.is_ignored(
+            Finder::Duplicates,
+            &group(&["X:\\a\\1.bin", "X:\\b\\1.bin"])
+        ));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

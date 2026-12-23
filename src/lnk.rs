@@ -18,8 +18,7 @@ fn u32_at(b: &[u8], off: usize) -> Option<usize> {
 fn ansi_z(b: &[u8], off: usize) -> Option<String> {
     let rest = b.get(off..)?;
     let end = rest.iter().position(|c| *c == 0)?;
-    // Not a full code-page decode, but exact for ASCII paths; others fall back to the raw scan.
-    Some(rest[..end].iter().map(|c| *c as char).collect())
+    crate::sys::ansi_text(&rest[..end])
 }
 
 fn utf16_z(b: &[u8], off: usize) -> Option<String> {

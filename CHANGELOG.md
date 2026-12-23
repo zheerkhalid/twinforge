@@ -3,6 +3,23 @@
 All notable changes to TwinForge are listed here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the version numbers follow [Semantic Versioning](https://semver.org/).
 
+## [1.3.2] - 2026-12-23
+
+### Fixed
+
+- **Files could be deleted for good instead of going to the Recycle Bin** where there is none: network folders, many USB drives, and files too large for the bin. Windows did that without a word. Such files are now left alone, and the report says why.
+- **One file reached in two ways was listed as two copies** (a folder and the drive letter mapped or substituted for it, or a share). TwinForge already refused to delete those when Windows gave both the same identity; it now also makes sure over the network, where the identities can differ, and exact duplicates no longer list them.
+- Similar pictures, videos, music and equal names: when the copy being kept had been changed since the scan, the other one was still removed. It is now left alone, as for exact duplicates. The kept copy is also looked at again before every single file, not only once per group.
+- **Undo for moves can be tried again.** When some files could not be put back (their old place was taken, or a drive was not connected), the whole action was marked as undone and those files had to be moved by hand. They now stay undoable. An undo runs in the background with progress and a Stop button, checks copies between drives before it removes anything, and also covers moves of more than 20,000 files completely.
+- **Closing the window during an action** could end TwinForge in the middle of a file and lose the History entry, and with it the undo. TwinForge now finishes the file at hand, writes the entry, and then closes.
+- **A damaged settings file no longer resets everything.** What can still be read is kept (your folders included), the damaged file is saved as `settings.json.damaged`, and TwinForge says so. The same goes for the list of hidden groups. Settings, hidden groups and History are written in one step, so a crash cannot leave half a file.
+- The confirmation now says when some of the selected files are not in the list at the moment because of the search text or the filter.
+- With *Look inside subfolders* off, a chosen folder (or reference folder) inside another chosen folder was never scanned. The same happened when a folder on the way to it was hidden.
+- *Changed from* and *Changed until* used days in Greenwich time, so files changed within a few hours of midnight fell on the wrong side.
+- Old shortcuts to places with Kurdish, Arabic or other non-English letters could be reported as broken although their target was there.
+- Folders given on the command line, and `--light`, replaced the remembered folders and theme. They now count for that run only.
+- A file that could not be looked at (no access, a drive that does not answer) was treated as already gone and left the list. A read-only file that could not be deleted lost its read-only mark.
+
 ## [1.3.1] - 2026-12-19
 
 ### Changed

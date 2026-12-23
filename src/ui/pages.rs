@@ -8,7 +8,7 @@ use crate::actions::{Method, Outcome, Plan, Report, Status};
 use crate::history::{self, Entry, Line};
 use crate::model::{ActionKind, Finder};
 use crate::settings::ThemeChoice;
-use crate::sys::{self, Guard};
+use crate::sys;
 use crate::util::{fmt_count, fmt_size};
 use eframe::egui::{
     self, vec2, Align, Color32, CornerRadius, Frame, Layout, Margin, Rect, RichText, Sense, Stroke,
@@ -39,6 +39,7 @@ pub fn demo_history() -> Vec<Entry> {
         size,
         note: note.to_string(),
         moved_to: to.map(PathBuf::from),
+        restored: false,
     };
     vec![
         Entry {
@@ -442,6 +443,9 @@ impl App {
                                 );
                                 let ok = l.note.is_empty();
                                 let text = match (&l.moved_to, ok) {
+                                    (Some(_), true) if l.restored => {
+                                        format!("{}   ·   moved back", l.path.to_string_lossy())
+                                    }
                                     (Some(to), true) => format!(
                                         "{}   →   {}",
                                         l.path.to_string_lossy(),
@@ -491,35 +495,8 @@ impl App {
             });
 
         if let Some(i) = undo {
-            if self.demo {
-                self.toast("Demo mode: nothing is changed on this PC.", false);
-            } else {
-                let app_dir = self.app_dir.clone();
-                match history::undo_moves(&app_dir, &mut self.history[i], &Guard::real()) {
-                    Ok(r) if r.problems.is_empty() => {
-                        self.toast(
-                            format!("{} moved back.", plural(r.restored, "file", "files")),
-                            false,
-                        );
-                    }
-                    Ok(r) => {
-                        let first = r
-                            .problems
-                            .first()
-                            .map(|(p, why)| format!("{}: {why}", p.to_string_lossy()))
-                            .unwrap_or_default();
-                        self.toast(
-                            format!(
-                                "{} moved back, {} could not be. {first}",
-                                r.restored,
-                                r.problems.len()
-                            ),
-                            true,
-                        );
-                    }
-                    Err(e) => self.toast(e, true),
-                }
-            }
+            let ctx = ui.ctx().clone();
+            self.start_undo(&ctx, i);
         }
         if let Some(i) = forget {
             if self.demo {
@@ -678,7 +655,7 @@ impl App {
                                 } else {
                                     let before = self.ignore.clone();
                                     self.ignore.clear();
-                                    match self.ignore.save(&self.app_dir) {
+                                    match self.save_ignore() {
                                         Ok(()) => self.toast(
                                             "Hidden groups will be listed again at the next scan.",
                                             false,
@@ -767,7 +744,7 @@ impl App {
                     });
                     for line in [
                         "At least one file of every group of copies always stays.",
-                        "Every file is checked again right before it is touched: same size, same date, and the kept copy must still be there.",
+                        "Every file is checked again right before it is touched: same size, same date, and the kept copy must still be there, unchanged.",
                         "Windows, Program Files, ProgramData and other system locations are never changed.",
                         "Junctions and symbolic links are never followed or removed.",
                         "Files in reference folders are never selected or changed.",
@@ -887,6 +864,22 @@ impl App {
                         );
                     });
                 }
+                if confirm.hidden > 0 {
+                    ui.horizontal_top(|ui| {
+                        ui.label(RichText::new(Icon::WARNING.glyph()).color(p.warn));
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!(
+                                    "{} of these {} not in the list right now, because of the search text or the filter. They are included.",
+                                    fmt_count(confirm.hidden as u64),
+                                    if confirm.hidden == 1 { "is" } else { "are" }
+                                ))
+                                .color(p.warn),
+                            )
+                            .wrap(),
+                        );
+                    });
+                }
                 Frame::new()
                     .fill(p.bg)
                     .corner_radius(CornerRadius::same(10))
@@ -988,6 +981,7 @@ impl App {
                 ui.set_width(460.0);
                 ui.label(
                     RichText::new(match job.action {
+                        _ if job.undo => "Moving back…",
                         ActionKind::Recycle => "Moving to the Recycle Bin…",
                         ActionKind::Delete => "Deleting…",
                         ActionKind::Move => "Moving…",
@@ -1156,26 +1150,7 @@ impl App {
                 });
             });
         if undo {
-            let app_dir = self.app_dir.clone();
-            if let Some(entry) = self.history.first_mut() {
-                match history::undo_moves(&app_dir, entry, &Guard::real()) {
-                    Ok(r) => {
-                        let n = r.problems.len();
-                        self.toast(
-                            if n == 0 {
-                                format!(
-                                    "{} moved back. Scan again to see them.",
-                                    plural(r.restored, "file", "files")
-                                )
-                            } else {
-                                format!("{} moved back, {n} could not be.", r.restored)
-                            },
-                            n > 0,
-                        );
-                    }
-                    Err(e) => self.toast(e, true),
-                }
-            }
+            self.start_undo(ctx, 0);
             close = true;
         }
         if close || modal.should_close() {

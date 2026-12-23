@@ -2867,16 +2867,15 @@ mod tests {
         cfg.min_size = 0;
         cfg.threads = 1;
         let p = std::sync::Arc::new(Progress::new());
-        let started = std::time::Instant::now();
         let scan = {
             let (cfg, p) = (cfg.clone(), p.clone());
             std::thread::spawn(move || scan_with(&cfg, &Guard::none(), &p))
         };
         std::thread::sleep(std::time::Duration::from_millis(400));
         p.cancel();
-        let cancelled_at = started.elapsed();
+        let cancelled_at = std::time::Instant::now();
         let r = scan.join().unwrap();
-        let after = started.elapsed() - cancelled_at;
+        let after = cancelled_at.elapsed();
         assert!(r.cancelled && r.groups.is_empty());
         assert!(r.errors.is_empty(), "{:?}", r.errors);
         assert!(after.as_secs_f64() < 2.0, "{after:?}");

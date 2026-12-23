@@ -14,7 +14,7 @@ Kurdish, Arabic, Persian and Hebrew file names are shown the way File Explorer s
   <img alt="Platform" src="https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6?style=for-the-badge&logo=windows11&logoColor=white" />
   <img alt="Rust" src="https://img.shields.io/badge/Rust-stable-B7410E?style=for-the-badge&logo=rust&logoColor=white" />
   <img alt="License" src="https://img.shields.io/badge/License-MIT-FF8A1F?style=for-the-badge" />
-  <img alt="EXE size" src="https://img.shields.io/badge/EXE-7.5%20MB-F0502D?style=for-the-badge" />
+  <img alt="EXE size" src="https://img.shields.io/badge/EXE-8.0%20MB-F0502D?style=for-the-badge" />
 </p>
 
 <p>
@@ -23,7 +23,7 @@ Kurdish, Arabic, Persian and Hebrew file names are shown the way File Explorer s
   <img alt="Recycle Bin" src="https://img.shields.io/badge/deletes%20to-Recycle%20Bin-10C98F?style=flat-square" />
   <img alt="Setup and portable" src="https://img.shields.io/badge/setup%20%2B%20portable-no%20runtimes-10C98F?style=flat-square" />
   <img alt="No telemetry" src="https://img.shields.io/badge/telemetry-none-10C98F?style=flat-square" />
-  <img alt="Tests" src="https://img.shields.io/badge/tests-161%20passing-10C98F?style=flat-square" />
+  <img alt="Tests" src="https://img.shields.io/badge/tests-173%20passing-10C98F?style=flat-square" />
   <img alt="Made by Zheer Khalid" src="https://img.shields.io/badge/made%20by-Zheer%20Khalid-FF5A4E?style=flat-square" />
 </p>
 
@@ -179,7 +179,7 @@ Get it from the [**latest release**](https://github.com/zheerkhalid/twinforge/re
 |---|---|
 | `TwinForge-Setup.exe` | Per-user installer with shortcuts and an uninstaller |
 | `TwinForge-x.y.z-portable-x64.zip` | Portable: unzip and run |
-| `TwinForge.exe` | The bare 7.5 MB EXE |
+| `TwinForge.exe` | The bare 8.0 MB EXE |
 
 ## 🛡️ Safety
 
@@ -187,10 +187,10 @@ A duplicate finder deletes files, so the engine itself refuses unsafe actions, n
 
 - **The last copy is never removed.** A plan that would delete every file in a group is refused.
 - **Re-checked right before deleting.** If a file's size, date or content changed since the scan, or the copy being kept is missing or changed, the file is left alone.
-- **Hard links are understood.** Two names for the same file on disk are never treated as "keep one, delete one".
+- **Hard links are understood.** Two names for the same file on disk, or two ways to the same folder (a mapped or substituted drive, a share), are never treated as "keep one, delete one".
 - **Protected locations are skipped:** Windows, Program Files and other system folders, plus your reference folders.
 - **Links are not followed.** Anything reached through a junction is left alone.
-- **Recycle Bin by default**, and a confirmation with exact counts and sizes.
+- **Recycle Bin by default**, and a confirmation with exact counts and sizes. Where there is no Recycle Bin (network folders, many USB drives, files too large for it) the file is left alone instead of being deleted for good.
 
 ## 📌 Good to know
 

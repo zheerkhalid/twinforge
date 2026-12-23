@@ -5,12 +5,11 @@
 //! each change, whether the change is safe:
 //!
 //! * a group never loses its last copy: at least one file that is **not**
-//!   marked for removal must still exist (and, for exact duplicates, be
-//!   unchanged since the scan);
+//!   marked for removal must still exist and be unchanged since the scan;
 //! * a file is only touched when its size and time stamp are what the scan
 //!   saw, and (optionally) when its bytes still equal the kept copy;
 //! * the "kept copy" must be a different file on disk, not another name of
-//!   the same file;
+//!   the same file (a hard link, or a second way to the same folder);
 //! * protected system locations and reference folders are never touched;
 //! * junctions and symbolic links are never followed or removed;
 //! * folders are only ever removed with `remove_dir`, which fails unless the
@@ -288,8 +287,11 @@ fn check_item(item: &PlanItem, guard: &Guard) -> Result<bool, String> {
     if guard.is_protected(&item.path) {
         return Err("It is in a protected system location.".into());
     }
-    let Ok(meta) = std::fs::symlink_metadata(&item.path) else {
-        return Ok(false);
+    let meta = match std::fs::symlink_metadata(&item.path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        // Not gone, just out of reach: it must stay in the list.
+        Err(e) => return Err(format!("It could not be checked: {}", explain_io(&e))),
     };
     use std::os::windows::fs::MetadataExt;
     if meta.file_attributes() & sys::FILE_ATTRIBUTE_REPARSE_POINT != 0
@@ -316,6 +318,13 @@ fn check_item(item: &PlanItem, guard: &Guard) -> Result<bool, String> {
     Ok(true)
 }
 
+const SAME_FILE: &str = "The copy that would remain is the same file on disk (a hard link or a second path to it), not a real copy.";
+
+/// Is this file still there as the scan saw it?
+fn unchanged(item: &PlanItem) -> bool {
+    plain_file(&item.path) == Some((item.size, item.modified))
+}
+
 /// Picks the copy that stays for `item`: a live keeper of the group that is a
 /// different file on disk (and, when asked, has the same bytes).
 fn pick_keeper(
@@ -329,12 +338,37 @@ fn pick_keeper(
     };
     let mut reason = "No other copy of this file would remain.".to_string();
     for k in keepers {
+        // Looked at again for every file: a long run gives the kept copy time
+        // to change.
+        if !unchanged(k) {
+            reason =
+                "The copy that would remain has changed or is gone. Scan again to be sure.".into();
+            continue;
+        }
         let Some(kid) = sys::file_id(&k.path) else {
             continue;
         };
         if kid.same_file(&id) {
-            reason = "The copy that would remain is the same file on disk (a hard link or a second path to it), not a real copy.".into();
+            reason = SAME_FILE.into();
             continue;
+        }
+        // One file can carry two identities when one of the ways to it leads
+        // over the network (a share of this PC, or two names of a server).
+        if sys::is_remote(&item.path) || sys::is_remote(&k.path) {
+            match sys::same_file_by_lock(&item.path, &k.path) {
+                Ok(false) => {}
+                Ok(true) => {
+                    reason = SAME_FILE.into();
+                    continue;
+                }
+                Err(e) => {
+                    reason = format!(
+                        "It could not be made sure that it and the kept copy are two files: {}",
+                        explain_io(&e)
+                    );
+                    continue;
+                }
+            }
         }
         if exact && verify {
             match same_content(&item.path, &k.path) {
@@ -370,8 +404,15 @@ fn delete_file(path: &Path) -> Result<(), String> {
     match std::fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(_) => {
+            let before = sys::attributes(path);
             clear_readonly(path);
-            std::fs::remove_file(path).map_err(|e| explain_io(&e))
+            std::fs::remove_file(path).map_err(|e| {
+                // Still there: leave it as it was.
+                if let Some(attrs) = before {
+                    sys::set_attributes(path, attrs);
+                }
+                explain_io(&e)
+            })
         }
     }
 }
@@ -395,7 +436,7 @@ fn remove_empty_tree(dir: &Path) -> Result<(), String> {
 }
 
 fn recycle(path: &Path) -> Result<(), String> {
-    sys::recycle(&[path.to_path_buf()])?;
+    sys::recycle(path)?;
     if std::fs::symlink_metadata(path).is_ok() {
         return Err("It is still there after the Recycle Bin took it (it may be in use).".into());
     }
@@ -433,7 +474,7 @@ pub fn move_target(path: &Path, dest: &Path) -> PathBuf {
 
 /// Moves a file or an empty folder. Across drives a file is copied, the copy
 /// is checked, and only then is the original removed.
-fn move_path(from: &Path, to: &Path, is_dir: bool) -> Result<(), String> {
+pub(crate) fn move_path(from: &Path, to: &Path, is_dir: bool) -> Result<(), String> {
     if let Some(parent) = to.parent() {
         std::fs::create_dir_all(parent).map_err(|e| explain_io(&e))?;
     }
@@ -609,16 +650,13 @@ pub fn execute(plan: &Plan, guard: &Guard, progress: &Progress) -> Report {
 
     'groups: for group in &plan.groups {
         // The copies that will stay: not marked, not doomed elsewhere, still
-        // there as plain files and (for exact duplicates) unchanged.
+        // there as plain files and unchanged.
         let keepers: Vec<&PlanItem> = if grouped {
             group
                 .items
                 .iter()
                 .filter(|k| !k.remove && !doomed.contains(&norm_path(&k.path.to_string_lossy())))
-                .filter(|k| match plain_file(&k.path) {
-                    Some((size, modified)) => !exact || (size == k.size && modified == k.modified),
-                    None => false,
-                })
+                .filter(|k| unchanged(k))
                 .collect()
         } else {
             Vec::new()
@@ -836,6 +874,21 @@ mod tests {
         assert_eq!((r.done(), r.refused()), (0, 1));
         assert!(b.exists());
 
+        // The same goes for pictures, videos, music and equal names.
+        for finder in [
+            Finder::SimilarImages,
+            Finder::SimilarVideos,
+            Finder::SameName,
+        ] {
+            let p = Plan {
+                finder,
+                ..p.clone()
+            };
+            let r = run(&p);
+            assert_eq!((r.done(), r.refused()), (0, 1), "{finder:?}");
+            assert!(b.exists());
+        }
+
         // A keeper that another group wants removed is no keeper at all.
         let a = s.file("a.bin", b"same content");
         let p = plan(
@@ -1011,6 +1064,78 @@ mod tests {
         );
         assert_eq!(run(&p).refused(), 1);
         assert!(a.exists());
+    }
+
+    /// The same folder reached twice (here through the name Windows gives
+    /// the volume, like a mapped or substituted drive).
+    #[test]
+    fn a_second_way_to_the_same_file_is_not_a_copy() {
+        let s = Sandbox::new("alias");
+        let a = s.file("a.bin", b"the only copy");
+        let Some(other_way) = by_volume_name(&a) else {
+            panic!("the volume of the temp folder has a name");
+        };
+        assert_eq!(fs::read(&other_way).unwrap(), b"the only copy");
+        for (keep, remove) in [(&a, &other_way), (&other_way, &a)] {
+            for method in [Method::Delete, Method::MoveTo(s.dir.join("out"))] {
+                let p = plan(
+                    Finder::Duplicates,
+                    method,
+                    vec![vec![item(keep, false), item(remove, true)]],
+                );
+                let r = run(&p);
+                assert!(refused(&r, 0).contains("same file"), "{:?}", r.outcomes);
+                assert!(a.exists());
+            }
+        }
+        // Nor does the scan list the two ways as duplicates.
+        let cfg = crate::model::ScanConfig::for_paths(&[
+            s.dir.clone(),
+            other_way.parent().unwrap().to_path_buf(),
+        ]);
+        let found = crate::dupes::scan_with(&cfg, &Guard::none(), &Progress::new());
+        assert_eq!(found.files_scanned, 2);
+        assert!(found.groups.is_empty());
+    }
+
+    fn by_volume_name(path: &Path) -> Option<PathBuf> {
+        use windows::core::PCWSTR;
+        use windows::Win32::Storage::FileSystem::GetVolumeNameForVolumeMountPointW;
+        let text = path.to_string_lossy().into_owned();
+        let root = sys::wide(&text[..3]);
+        let mut name = [0u16; 64];
+        unsafe { GetVolumeNameForVolumeMountPointW(PCWSTR(root.as_ptr()), &mut name).ok()? };
+        let len = name.iter().position(|c| *c == 0)?;
+        Some(PathBuf::from(format!(
+            "{}{}",
+            String::from_utf16_lossy(&name[..len]),
+            &text[3..]
+        )))
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_deleted_stays_as_it_was() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let s = Sandbox::new("stuck");
+        let a = s.file("a.bin", b"same content");
+        let b = s.file("b.bin", b"same content");
+        sys::set_attributes(&b, sys::FILE_ATTRIBUTE_READONLY);
+        let p = plan(
+            Finder::Duplicates,
+            Method::Delete,
+            vec![vec![item(&a, false), item(&b, true)]],
+        );
+        // Open elsewhere without the right to delete it meanwhile.
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&b)
+            .unwrap();
+        assert_eq!(run(&p).failed(), 1);
+        drop(held);
+        let attrs = sys::attributes(&b).unwrap();
+        assert_ne!(attrs & sys::FILE_ATTRIBUTE_READONLY, 0);
+        sys::set_attributes(&b, sys::FILE_ATTRIBUTE_NORMAL);
     }
 
     #[test]

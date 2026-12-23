@@ -2,21 +2,30 @@
 //! guard and the list of protected system locations.
 
 use crate::util::norm_path;
+use std::cell::Cell;
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HANDLE, HWND};
+use windows::core::{implement, HRESULT, PCWSTR};
+use windows::Win32::Foundation::{E_ABORT, HANDLE, HWND};
+use windows::Win32::Globalization::{MultiByteToWideChar, CP_ACP, MB_ERR_INVALID_CHARS};
 use windows::Win32::Storage::FileSystem::{
-    GetFileInformationByHandle, GetLogicalDrives, SetFileAttributesW, BY_HANDLE_FILE_INFORMATION,
-    FILE_FLAGS_AND_ATTRIBUTES,
+    GetDriveTypeW, GetFileInformationByHandle, GetLogicalDrives, SetFileAttributesW,
+    BY_HANDLE_FILE_INFORMATION, FILE_FLAGS_AND_ATTRIBUTES,
+};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
 };
 use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
 use windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime};
 use windows::Win32::UI::Shell::{
-    SHFileOperationW, ShellExecuteW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
-    FO_DELETE, SHFILEOPSTRUCTW,
+    FileOperation, IFileOperation, IFileOperationProgressSink, IFileOperationProgressSink_Impl,
+    IShellItem, SHCreateItemFromParsingName, ShellExecuteW, FOFX_EARLYFAILURE,
+    FOFX_RECYCLEONDELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
+    TSF_DELETE_RECYCLE_IF_POSSIBLE,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
@@ -25,6 +34,7 @@ pub const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
 pub const FILE_ATTRIBUTE_SYSTEM: u32 = 0x4;
 pub const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
 pub const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+pub const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
 pub const FILE_ATTRIBUTE_OFFLINE: u32 = 0x1000;
 pub const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
 const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
@@ -259,6 +269,55 @@ pub fn file_id(path: &Path) -> Option<FileId> {
     })
 }
 
+/// Does the path lead over the network (a share or a mapped drive)?
+pub fn is_remote(path: &Path) -> bool {
+    const DRIVE_REMOTE: u32 = 4;
+    let p = norm_path(&path.to_string_lossy());
+    if p.starts_with("\\\\") {
+        return true;
+    }
+    let Some(drive) = p.get(..2).filter(|d| d.ends_with(':')) else {
+        return false;
+    };
+    let root = wide(&format!("{drive}\\"));
+    unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) == DRIVE_REMOTE }
+}
+
+/// Finds out whether two paths lead to one file without trusting the numbers
+/// the drives report: while the first is held open for nobody else, the
+/// second cannot be opened if it is the same file. An error means that it
+/// could not be found out.
+pub fn same_file_by_lock(a: &Path, b: &Path) -> std::io::Result<bool> {
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    let _held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(a)?;
+    match std::fs::File::open(b) {
+        Ok(_) => Ok(false),
+        Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => Ok(true),
+        Err(e) => Err(e),
+    }
+}
+
+/// Text in the code page of this PC. `None` when it is not valid there, or
+/// when letters were already lost in it (they turn into question marks).
+pub fn ansi_text(bytes: &[u8]) -> Option<String> {
+    decode_ansi(bytes, CP_ACP)
+}
+
+fn decode_ansi(bytes: &[u8], code_page: u32) -> Option<String> {
+    if bytes.contains(&b'?') {
+        return None;
+    }
+    if bytes.is_ascii() {
+        return String::from_utf8(bytes.to_vec()).ok();
+    }
+    let mut out = vec![0u16; bytes.len() * 2];
+    let n = unsafe { MultiByteToWideChar(code_page, MB_ERR_INVALID_CHARS, bytes, Some(&mut out)) };
+    (n > 0).then(|| String::from_utf16_lossy(&out[..n as usize]))
+}
+
 /// The drive roots that exist right now (`C:\`, `D:\`, ...).
 pub fn drives() -> Vec<PathBuf> {
     let mask = unsafe { GetLogicalDrives() };
@@ -268,36 +327,188 @@ pub fn drives() -> Vec<PathBuf> {
         .collect()
 }
 
-/// Sends files or folders to the Recycle Bin in one shell operation.
-pub fn recycle(paths: &[PathBuf]) -> Result<(), String> {
+/// What the Recycle Bin is told to do with each item: take it, or leave it.
+/// Windows would otherwise delete for good, without a word, whatever cannot
+/// go to the bin (network folders, many USB drives, files too large for it).
+#[implement(IFileOperationProgressSink)]
+struct BinOrNothing {
+    /// An item that has no bin to go to was left alone.
+    no_bin: Rc<Cell<bool>>,
+    /// Why an item could not be moved.
+    failure: Rc<Cell<HRESULT>>,
+}
+
+#[allow(non_snake_case)]
+impl IFileOperationProgressSink_Impl for BinOrNothing_Impl {
+    fn PreDeleteItem(&self, flags: u32, _: Option<&IShellItem>) -> windows::core::Result<()> {
+        if flags & TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32 == 0 {
+            self.no_bin.set(true);
+            return Err(E_ABORT.into());
+        }
+        Ok(())
+    }
+    fn PostDeleteItem(
+        &self,
+        _: u32,
+        _: Option<&IShellItem>,
+        result: HRESULT,
+        _: Option<&IShellItem>,
+    ) -> windows::core::Result<()> {
+        if result.is_err() {
+            self.failure.set(result);
+        }
+        Ok(())
+    }
+    fn StartOperations(&self) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn FinishOperations(&self, _: HRESULT) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PreRenameItem(
+        &self,
+        _: u32,
+        _: Option<&IShellItem>,
+        _: &PCWSTR,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PostRenameItem(
+        &self,
+        _: u32,
+        _: Option<&IShellItem>,
+        _: &PCWSTR,
+        _: HRESULT,
+        _: Option<&IShellItem>,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PreMoveItem(
+        &self,
+        _: u32,
+        _: Option<&IShellItem>,
+        _: Option<&IShellItem>,
+        _: &PCWSTR,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PostMoveItem(
+        &self,
+        _: u32,
+        _: Option<&IShellItem>,
+        _: Option<&IShellItem>,
+        _: &PCWSTR,
+        _: HRESULT,
+        _: Option<&IShellItem>,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PreCopyItem(
+        &self,
+        _: u32,
+        _: Option<&IShellItem>,
+        _: Option<&IShellItem>,
+        _: &PCWSTR,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PostCopyItem(
+        &self,
+        _: u32,
+        _: Option<&IShellItem>,
+        _: Option<&IShellItem>,
+        _: &PCWSTR,
+        _: HRESULT,
+        _: Option<&IShellItem>,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PreNewItem(&self, _: u32, _: Option<&IShellItem>, _: &PCWSTR) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PostNewItem(
+        &self,
+        _: u32,
+        _: Option<&IShellItem>,
+        _: &PCWSTR,
+        _: &PCWSTR,
+        _: u32,
+        _: HRESULT,
+        _: Option<&IShellItem>,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn UpdateProgress(&self, _: u32, _: u32) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn ResetTimer(&self) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PauseTimer(&self) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn ResumeTimer(&self) -> windows::core::Result<()> {
+        Ok(())
+    }
+}
+
+/// Said when an item cannot go to a Recycle Bin.
+pub const NO_BIN: &str = "There is no Recycle Bin for it here (a network folder, some USB drives, or a file too large for the bin). It was left alone; \"Delete permanently\" or \"Move to a folder\" still work.";
+
+/// Sends one file or folder to the Recycle Bin. What cannot go there is left
+/// alone, never deleted for good.
+pub fn recycle(path: &Path) -> Result<(), String> {
     guard_write()?;
-    if paths.is_empty() {
-        return Ok(());
+    // The shell does not understand the long-path prefix.
+    let mut name: Vec<u16> = path.as_os_str().encode_wide().collect();
+    let prefix: Vec<u16> = "\\\\?\\".encode_utf16().collect();
+    if name.starts_with(&prefix) && name.get(5) == Some(&(b':' as u16)) {
+        name.drain(..prefix.len());
     }
-    // SHFileOperation wants a double-NUL-terminated list of NUL-terminated paths.
-    let mut from: Vec<u16> = Vec::new();
-    for p in paths {
-        let text = p.to_string_lossy();
-        // The shell API does not understand the long-path prefix.
-        let text = text.strip_prefix("\\\\?\\").unwrap_or(&text);
-        from.extend(text.encode_utf16());
-        from.push(0);
+    name.push(0);
+    let failed = |e: windows::core::Error| format!("The Recycle Bin refused it: {}", e.message());
+    let no_bin = Rc::new(Cell::new(false));
+    let failure = Rc::new(Cell::new(HRESULT(0)));
+    // SAFETY: COM calls on objects made here, on a thread that has COM set up
+    // for the length of the call; `name` outlives the call that reads it.
+    unsafe {
+        let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        let run = || -> windows::core::Result<bool> {
+            let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
+            op.SetOperationFlags(
+                FOF_ALLOWUNDO
+                    | FOF_NOCONFIRMATION
+                    | FOF_SILENT
+                    | FOF_NOERRORUI
+                    | FOFX_EARLYFAILURE
+                    | FOFX_RECYCLEONDELETE,
+            )?;
+            let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(name.as_ptr()), None)?;
+            let sink: IFileOperationProgressSink = BinOrNothing {
+                no_bin: no_bin.clone(),
+                failure: failure.clone(),
+            }
+            .into();
+            op.DeleteItem(&item, &sink)?;
+            op.PerformOperations()?;
+            Ok(op.GetAnyOperationsAborted()?.as_bool())
+        };
+        let result = run();
+        if com {
+            CoUninitialize();
+        }
+        if no_bin.get() {
+            return Err(NO_BIN.into());
+        }
+        if failure.get().is_err() {
+            return Err(failed(failure.get().into()));
+        }
+        match result {
+            Ok(false) => Ok(()),
+            Ok(true) => Err("The operation was cancelled.".into()),
+            Err(e) => Err(failed(e)),
+        }
     }
-    from.push(0);
-    let mut op = SHFILEOPSTRUCTW {
-        wFunc: FO_DELETE,
-        pFrom: PCWSTR(from.as_ptr()),
-        fFlags: (FOF_ALLOWUNDO.0 | FOF_NOCONFIRMATION.0 | FOF_SILENT.0 | FOF_NOERRORUI.0) as u16,
-        ..Default::default()
-    };
-    let code = unsafe { SHFileOperationW(&mut op) };
-    if code != 0 {
-        return Err(format!("The Recycle Bin refused it (code {code:#x})."));
-    }
-    if op.fAnyOperationsAborted.as_bool() {
-        return Err("The operation was cancelled.".into());
-    }
-    Ok(())
 }
 
 /// `%LOCALAPPDATA%\TwinForge`: settings, hash cache and undo logs.
@@ -521,6 +732,56 @@ mod tests {
         assert!(!passes_through_link(&a));
         assert!(drives().iter().any(|d| d.exists()));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn one_file_under_two_names_is_noticed() {
+        let dir = std::env::temp_dir().join(format!("twinforge-sys-lock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b, c) = (dir.join("a.bin"), dir.join("b.bin"), dir.join("c.bin"));
+        std::fs::write(&a, b"same").unwrap();
+        std::fs::write(&c, b"same").unwrap();
+        std::fs::hard_link(&a, &b).unwrap();
+        assert!(same_file_by_lock(&a, &b).unwrap());
+        assert!(!same_file_by_lock(&a, &c).unwrap());
+        // In use by someone else: not known, and that is what is said.
+        let busy = std::fs::File::open(&a).unwrap();
+        assert!(same_file_by_lock(&a, &c).is_err());
+        drop(busy);
+        assert!(is_remote(Path::new("\\\\server\\share\\a.bin")));
+        assert!(is_remote(Path::new("\\\\?\\UNC\\server\\share\\a.bin")));
+        assert!(!is_remote(&a));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn what_cannot_go_to_the_bin_is_left_alone() {
+        let no_bin = Rc::new(Cell::new(false));
+        let sink: IFileOperationProgressSink = BinOrNothing {
+            no_bin: no_bin.clone(),
+            failure: Rc::new(Cell::new(HRESULT(0))),
+        }
+        .into();
+        // SAFETY: calls on an object made just above.
+        unsafe {
+            let bin = TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32;
+            assert!(sink.PreDeleteItem(bin | 2, None).is_ok());
+            assert!(!no_bin.get());
+            let refused = sink.PreDeleteItem(2, None).unwrap_err();
+            assert_eq!(refused.code(), E_ABORT);
+            assert!(no_bin.get());
+        }
+    }
+
+    #[test]
+    fn code_page_text() {
+        assert_eq!(
+            decode_ansi(b"C:\\a.exe", 1256).as_deref(),
+            Some("C:\\a.exe")
+        );
+        assert_eq!(decode_ansi(&[0xC7, 0xE1], 1256).as_deref(), Some("ال"));
+        assert_eq!(decode_ansi(&[0xFF, 0xFE], 65001), None);
+        assert_eq!(decode_ansi(b"C:\\???.exe", 1252), None);
     }
 
     #[test]

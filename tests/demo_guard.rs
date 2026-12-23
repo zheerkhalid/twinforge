@@ -55,7 +55,7 @@ fn nothing_is_written_or_removed_in_demo_mode() {
     }
     assert!(a.exists() && b.exists());
     assert!(!dir.join("out").exists());
-    assert!(sys::recycle(std::slice::from_ref(&b)).is_err());
+    assert!(sys::recycle(&b).is_err());
     assert!(Settings::default().save(&dir.join("app")).is_err());
     assert!(export::write(
         &ScanResult::empty(Finder::Duplicates),

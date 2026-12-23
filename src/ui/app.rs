@@ -6,10 +6,11 @@ use super::scan_view::SetupText;
 use super::theme::{self, pal, pal_ctx, regular, semibold, Icon};
 use super::widgets;
 use crate::actions::{self, Method, Plan, Report};
-use crate::history::{self, Entry};
-use crate::ignore::IgnoreList;
+use crate::history::{self, Entry, UndoReport};
+use crate::ignore::{self, IgnoreList};
 use crate::model::{ActionKind, ExportFormat, Finder, Progress, ScanResult};
-use crate::settings::Settings;
+use crate::settings::{self, Settings, ThemeChoice};
+use crate::store::{self, Loaded};
 use crate::sys::{self, Guard};
 use crate::util::{fmt_count, fmt_size};
 use crate::{demo, engine, export};
@@ -21,7 +22,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// How the app was started.
 #[derive(Clone, Debug, Default)]
@@ -64,9 +65,12 @@ pub enum Tab {
     Settings,
 }
 
+/// What a background thread has finished.
 pub enum Msg {
-    ScanDone(u64, Finder, Box<ScanResult>),
-    ActionDone(Finder, Box<Report>),
+    Scan(u64, Finder, Box<ScanResult>),
+    /// The report, its log entry and whether that could be saved.
+    Action(Box<Report>, Box<Entry>, Result<(), String>),
+    Undo(Box<Entry>, Result<UndoReport, String>),
 }
 
 /// A scan that is running in the background.
@@ -79,12 +83,40 @@ pub struct Running {
 /// An action (delete, move, link) that is running in the background.
 pub struct Job {
     pub action: ActionKind,
+    /// Moves are being taken back.
+    pub undo: bool,
     pub progress: Arc<Progress>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+/// What the command line asked for in place of the remembered settings, for
+/// this run only.
+#[derive(Clone, Debug, Default)]
+struct Borrowed {
+    theme: Option<ThemeChoice>,
+    include: Option<Vec<PathBuf>>,
+}
+
+impl Borrowed {
+    /// The settings to write to disk: as they are, but with the remembered
+    /// values (`saved`) wherever the borrowed ones are still in place.
+    fn give_back(&self, now: &Settings, saved: &Settings) -> Settings {
+        let mut out = now.clone();
+        if self.theme == Some(now.theme) {
+            out.theme = saved.theme;
+        }
+        if self.include.as_ref() == Some(&now.scan.include) {
+            out.scan.include = saved.scan.include.clone();
+        }
+        out
+    }
 }
 
 /// An action waiting for the user's "yes".
 pub struct Confirm {
     pub plan: Plan,
+    /// How many of the selected files the list does not show right now.
+    pub hidden: usize,
 }
 
 /// The one-time download of the AI matching files, running in the background.
@@ -110,6 +142,12 @@ pub struct App {
     pub(super) demo: bool,
     pub(super) settings: Settings,
     pub(super) saved_settings: Settings,
+    borrowed: Borrowed,
+    /// A file that is there but could not be read is not written over.
+    keep_settings_file: bool,
+    keep_ignore_file: bool,
+    /// The window closes as soon as the running action has stopped.
+    closing: bool,
     pub(super) setup: SetupText,
     pub(super) tab: Tab,
     pub(super) tz_offset: i64,
@@ -167,6 +205,34 @@ pub fn dropped_folders(dropped: &[PathBuf]) -> Vec<PathBuf> {
     folders
 }
 
+/// How an undo went, in words, and whether anything went wrong.
+fn undo_words(r: &UndoReport) -> (String, bool) {
+    let files = |n: usize| {
+        format!(
+            "{} {}",
+            fmt_count(n as u64),
+            if n == 1 { "file" } else { "files" }
+        )
+    };
+    let mut text = format!("{} moved back.", files(r.restored));
+    if let Some((path, why)) = r.problems.first() {
+        text = format!(
+            "{} moved back, {} could not be. {}: {why}",
+            files(r.restored),
+            fmt_count(r.problems.len() as u64),
+            path.to_string_lossy()
+        );
+    } else if r.cancelled {
+        text = format!(
+            "Stopped. {} moved back; the rest can still be undone from History.",
+            files(r.restored)
+        );
+    } else if r.restored > 0 {
+        text.push_str(" Scan again to see them.");
+    }
+    (text, !r.problems.is_empty())
+}
+
 /// Starts the window.
 pub fn run(options: Options, icon: egui::IconData) -> eframe::Result<()> {
     sys::set_demo(options.demo);
@@ -201,17 +267,43 @@ impl App {
         } else {
             options.app_dir.clone().unwrap_or_else(sys::app_dir)
         };
-        let mut settings = if options.demo {
-            super::scan_view::demo_settings()
+        let (mut settings, settings_state) = if options.demo {
+            (super::scan_view::demo_settings(), Loaded::Fine)
         } else {
-            Settings::load(&app_dir)
+            Settings::load_checked(&app_dir)
         };
+        let (ignore, ignore_state) = if options.demo {
+            (IgnoreList::default(), Loaded::Fine)
+        } else {
+            IgnoreList::load_checked(&app_dir)
+        };
+        let mut problems: Vec<String> = Vec::new();
+        for (state, file, what) in [
+            (settings_state, settings::FILE, "settings"),
+            (ignore_state, ignore::FILE, "list of hidden groups"),
+        ] {
+            match state {
+                Loaded::Fine => {}
+                Loaded::Damaged => {
+                    store::keep_damaged(&app_dir.join(file));
+                    problems.push(format!(
+                        "The file with your {what} was damaged. What could be read is kept; the damaged file is saved as {file}.damaged."
+                    ));
+                }
+                Loaded::Unreadable => problems.push(format!(
+                    "The file with your {what} could not be opened. Changes to it are not saved this time."
+                )),
+            }
+        }
         let saved_settings = settings.clone();
+        let mut borrowed = Borrowed::default();
         if options.light {
-            settings.theme = crate::settings::ThemeChoice::Light;
+            settings.theme = ThemeChoice::Light;
+            borrowed.theme = Some(settings.theme);
         }
         if !options.paths.is_empty() {
             settings.scan.include = options.paths.clone();
+            borrowed.include = Some(options.paths.clone());
         }
         theme::apply_choice(ctx, settings.theme);
         if !options.demo {
@@ -232,11 +324,11 @@ impl App {
             } else {
                 history::load_all(&app_dir)
             },
-            ignore: if options.demo {
-                IgnoreList::default()
-            } else {
-                IgnoreList::load(&app_dir)
-            },
+            ignore,
+            borrowed,
+            keep_settings_file: settings_state == Loaded::Unreadable,
+            keep_ignore_file: ignore_state == Loaded::Unreadable,
+            closing: false,
             app_dir,
             demo: options.demo,
             setup: SetupText::from_config(&settings.scan),
@@ -281,6 +373,9 @@ impl App {
                 app.results
                     .insert(finder, ResultsState::new(demo::result(finder)));
             }
+        }
+        for text in problems {
+            app.toast(text, true);
         }
         app.apply_view(
             options.view.as_deref().unwrap_or("duplicates"),
@@ -330,7 +425,7 @@ impl App {
                     state.pose("selected");
                     let plan = Plan::from_result(&state.result, Method::Recycle, true);
                     if view == "confirm" {
-                        self.confirm = Some(Confirm { plan });
+                        self.confirm = Some(Confirm { plan, hidden: 0 });
                     } else {
                         self.report = Some(super::pages::demo_report(&plan));
                     }
@@ -384,7 +479,7 @@ impl App {
         let (tx, p, c) = (self.tx.clone(), progress.clone(), ctx.clone());
         std::thread::spawn(move || {
             let result = engine::run(finder, &cfg, &p);
-            let _ = tx.send(Msg::ScanDone(generation, finder, Box::new(result)));
+            let _ = tx.send(Msg::Scan(generation, finder, Box::new(result)));
             c.request_repaint();
         });
         self.results.remove(&finder);
@@ -462,13 +557,24 @@ impl App {
 
     /// Writes the settings when they differ from what is on disk.
     pub(super) fn persist_settings(&mut self) {
-        if self.demo || self.settings == self.saved_settings {
+        let settings = self
+            .borrowed
+            .give_back(&self.settings, &self.saved_settings);
+        if self.demo || self.keep_settings_file || settings == self.saved_settings {
             return;
         }
-        match self.settings.save(&self.app_dir) {
-            Ok(()) => self.saved_settings = self.settings.clone(),
+        match settings.save(&self.app_dir) {
+            Ok(()) => self.saved_settings = settings,
             Err(e) => self.toast(e, true),
         }
+    }
+
+    /// Writes the list of hidden groups.
+    pub(super) fn save_ignore(&self) -> Result<(), String> {
+        if self.keep_ignore_file {
+            return Err("The file with your hidden groups could not be opened when TwinForge started, so it is not changed. Start TwinForge again.".into());
+        }
+        self.ignore.save(&self.app_dir)
     }
 
     pub(super) fn toast(&mut self, text: impl Into<String>, error: bool) {
@@ -482,7 +588,7 @@ impl App {
     fn drain_messages(&mut self) {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
-                Msg::ScanDone(generation, finder, mut result) => {
+                Msg::Scan(generation, finder, mut result) => {
                     if self.running.as_ref().map(|r| r.generation) != Some(generation) {
                         continue;
                     }
@@ -514,17 +620,30 @@ impl App {
                     self.toast(text, false);
                     self.results.insert(finder, ResultsState::new(*result));
                 }
-                Msg::ActionDone(finder, report) => {
+                Msg::Action(report, entry, saved) => {
                     self.job = None;
-                    let entry = Entry::from_report(&report);
-                    if let Err(e) = history::save(&self.app_dir, &entry) {
+                    if let Err(e) = saved {
                         self.toast(e, true);
                     }
-                    self.history.insert(0, entry);
-                    if let Some(state) = self.results.get_mut(&finder) {
+                    self.history.insert(0, *entry);
+                    self.history_open = None; // it was a place in the list
+                    if let Some(state) = self.results.get_mut(&report.finder) {
                         state.remove_paths(&report.gone_paths());
                     }
                     self.report = Some(*report);
+                }
+                Msg::Undo(entry, result) => {
+                    self.job = None;
+                    if let Some(e) = self.history.iter_mut().find(|e| e.id == entry.id) {
+                        *e = *entry;
+                    }
+                    match result {
+                        Ok(r) => {
+                            let (text, bad) = undo_words(&r);
+                            self.toast(text, bad);
+                        }
+                        Err(e) => self.toast(e, true),
+                    }
                 }
             }
         }
@@ -548,7 +667,7 @@ impl App {
                     return;
                 }
                 if self.ignore.add(finder, &paths) {
-                    if let Err(e) = self.ignore.save(&self.app_dir) {
+                    if let Err(e) = self.save_ignore() {
                         self.toast(e, true);
                         return;
                     }
@@ -622,7 +741,8 @@ impl App {
             }
         };
         let plan = Plan::from_result(&state.result, method, self.settings.verify_before_remove);
-        self.confirm = Some(Confirm { plan });
+        let hidden = state.hidden_selected(&self.search);
+        self.confirm = Some(Confirm { plan, hidden });
     }
 
     fn run_plan(&mut self, ctx: &egui::Context, plan: Plan) {
@@ -630,17 +750,72 @@ impl App {
             self.toast("Demo mode: nothing is changed on this PC.", false);
             return;
         }
-        let progress = Arc::new(Progress::new());
-        self.job = Some(Job {
-            action: plan.method.kind(),
-            progress: progress.clone(),
+        let action = plan.method.kind();
+        let app_dir = self.app_dir.clone();
+        self.start_job(ctx, action, false, move |progress| {
+            let report = actions::execute(&plan, &Guard::real(), progress);
+            // Written down right here, so that it is on disk even when the
+            // window is already gone.
+            let entry = Entry::from_report(&report);
+            let saved = history::save(&app_dir, &entry);
+            Msg::Action(Box::new(report), Box::new(entry), saved)
         });
-        let (tx, c) = (self.tx.clone(), ctx.clone());
-        std::thread::spawn(move || {
-            let report = actions::execute(&plan, &Guard::real(), &progress);
-            let _ = tx.send(Msg::ActionDone(plan.finder, Box::new(report)));
+    }
+
+    /// Puts the files of a move action back, in the background.
+    pub(super) fn start_undo(&mut self, ctx: &egui::Context, index: usize) {
+        if self.demo {
+            self.toast("Demo mode: nothing is changed on this PC.", false);
+            return;
+        }
+        if self.job.is_some() {
+            return;
+        }
+        let Some(mut entry) = self.history.get(index).cloned() else {
+            return;
+        };
+        let app_dir = self.app_dir.clone();
+        self.start_job(ctx, ActionKind::Move, true, move |progress| {
+            let result = history::undo_moves(&app_dir, &mut entry, &Guard::real(), progress);
+            Msg::Undo(Box::new(entry), result)
+        });
+    }
+
+    fn start_job(
+        &mut self,
+        ctx: &egui::Context,
+        action: ActionKind,
+        undo: bool,
+        work: impl FnOnce(&Progress) -> Msg + Send + 'static,
+    ) {
+        let progress = Arc::new(Progress::new());
+        let (tx, c, p) = (self.tx.clone(), ctx.clone(), progress.clone());
+        let thread = std::thread::spawn(move || {
+            let _ = tx.send(work(&p));
             c.request_repaint();
         });
+        self.job = Some(Job {
+            action,
+            undo,
+            progress,
+            thread,
+        });
+    }
+
+    /// Closing the window stops a running action after the file it is at, and
+    /// only then ends TwinForge: never in the middle of a file, and never
+    /// without writing down what was done.
+    fn handle_close(&mut self, ctx: &egui::Context) {
+        if let Some(job) = &self.job {
+            if ctx.input(|i| i.viewport().close_requested()) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                job.progress.cancel();
+                self.closing = true;
+            }
+        } else if self.closing {
+            self.closing = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
     }
 
     // ----------------------------------------------------------------------------------
@@ -1301,6 +1476,7 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_messages();
+        self.handle_close(ctx);
         self.handle_drops(ctx);
         self.handle_keys(ctx);
         self.handle_screenshot(ctx);
@@ -1356,7 +1532,12 @@ impl eframe::App for App {
             r.progress.cancel();
         }
         if let Some(j) = &self.job {
+            // Windows is shutting down: let the file at hand be finished.
             j.progress.cancel();
+            let started = Instant::now();
+            while !j.thread.is_finished() && started.elapsed() < Duration::from_secs(20) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
         }
         if self.setup.apply(&mut self.settings.scan).is_ok() {
             self.persist_settings();
@@ -1367,6 +1548,50 @@ impl eframe::App for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folders_from_the_command_line_do_not_replace_the_remembered_ones() {
+        let mut saved = Settings::default();
+        saved.scan.include = vec!["X:\\Mine".into(), "X:\\Photos".into()];
+        let mut now = saved.clone();
+        now.scan.include = vec!["X:\\Once".into()];
+        now.theme = ThemeChoice::Light;
+        let borrowed = Borrowed {
+            theme: Some(ThemeChoice::Light),
+            include: Some(now.scan.include.clone()),
+        };
+        assert_eq!(borrowed.give_back(&now, &saved), saved);
+        // Other changes are kept, and so is a list that was edited since.
+        now.thumbnails = false;
+        now.scan.include.push("X:\\More".into());
+        let out = borrowed.give_back(&now, &saved);
+        assert!(!out.thumbnails && out.theme == saved.theme);
+        assert_eq!(out.scan.include, now.scan.include);
+        // Without a command line everything is written as it is.
+        assert_eq!(Borrowed::default().give_back(&now, &saved), now);
+    }
+
+    #[test]
+    fn undo_is_told_in_plain_words() {
+        let mut r = UndoReport {
+            restored: 2,
+            ..Default::default()
+        };
+        assert_eq!(
+            undo_words(&r),
+            ("2 files moved back. Scan again to see them.".into(), false)
+        );
+        r.cancelled = true;
+        assert!(undo_words(&r).0.contains("can still be undone"));
+        r.problems.push(("X:\\a".into(), "why".into()));
+        assert_eq!(
+            undo_words(&r),
+            (
+                "2 files moved back, 1 could not be. X:\\a: why".into(),
+                true
+            )
+        );
+    }
 
     #[test]
     fn a_drop_becomes_a_list_of_folders() {

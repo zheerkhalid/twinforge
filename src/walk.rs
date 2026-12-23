@@ -82,6 +82,11 @@ fn push_error(errors: &mut Vec<String>, text: String) {
 /// The scan roots: include and reference folders, without duplicates and
 /// without folders that lie inside another root (which would list files twice).
 pub fn roots(cfg: &ScanConfig) -> Vec<PathBuf> {
+    split_roots(cfg).0
+}
+
+/// The [`roots`], and the chosen folders that lie inside one of them.
+fn split_roots(cfg: &ScanConfig) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let mut all: Vec<PathBuf> = Vec::new();
     for p in cfg.include.iter().chain(cfg.reference.iter()) {
         if p.as_os_str().is_empty() {
@@ -92,16 +97,14 @@ pub fn roots(cfg: &ScanConfig) -> Vec<PathBuf> {
             all.push(p.clone());
         }
     }
-    let keep: Vec<PathBuf> = all
-        .iter()
-        .filter(|p| {
-            !all.iter().any(|q| {
-                norm_path(&q.to_string_lossy()) != norm_path(&p.to_string_lossy()) && within(p, q)
-            })
+    let (mut nested, outer): (Vec<PathBuf>, Vec<PathBuf>) = all.iter().cloned().partition(|p| {
+        all.iter().any(|q| {
+            norm_path(&q.to_string_lossy()) != norm_path(&p.to_string_lossy()) && within(p, q)
         })
-        .cloned()
-        .collect();
-    keep
+    });
+    // Outer folders first.
+    nested.sort_by_key(|p| norm_path(&p.to_string_lossy()).len());
+    (outer, nested)
 }
 
 fn name_excluded(cfg: &ScanConfig, name: &str) -> bool {
@@ -123,62 +126,103 @@ pub fn walk_with(cfg: &ScanConfig, opts: WalkOptions, guard: &Guard, progress: &
 
     // (folder, index in tree.dirs)
     let mut stack: Vec<(PathBuf, usize)> = Vec::new();
-    for root in roots(cfg) {
-        let meta = match std::fs::symlink_metadata(&root) {
-            Ok(m) => m,
-            Err(e) => {
-                push_error(&mut tree.errors, format!("{}: {e}", root.to_string_lossy()));
-                continue;
-            }
-        };
-        // A drive root reports odd attributes; only a real link is refused.
-        if root.parent().is_some()
-            && meta.file_attributes() & sys::FILE_ATTRIBUTE_REPARSE_POINT != 0
+    let (outer, nested) = split_roots(cfg);
+    for root in outer {
+        add_root(cfg, opts, guard, root, &mut tree, &mut stack);
+    }
+    walk_stack(cfg, opts, guard, progress, &mut tree, &mut stack);
+    // A chosen folder inside another one was usually walked with it. Not so
+    // when subfolders are left out or a folder in between is hidden: the
+    // choice still counts.
+    for root in nested {
+        if progress.cancelled() {
+            break;
+        }
+        let key = norm_path(&root.to_string_lossy());
+        let known = |p: &Path| norm_path(&p.to_string_lossy()) == key;
+        if cfg.is_excluded(&root)
+            || tree.dirs.iter().any(|d| known(&d.path))
+            || tree.files.iter().any(|f| known(&f.path))
         {
-            push_error(
-                &mut tree.errors,
-                format!(
-                    "{}: this is a link to another place and is not followed.",
-                    root.to_string_lossy()
-                ),
-            );
             continue;
         }
-        if cfg.skip_system && guard.is_protected(&root) {
-            push_error(
-                &mut tree.errors,
-                format!(
-                    "{}: protected system location, skipped.",
-                    root.to_string_lossy()
-                ),
-            );
-            continue;
+        add_root(cfg, opts, guard, root, &mut tree, &mut stack);
+        walk_stack(cfg, opts, guard, progress, &mut tree, &mut stack);
+    }
+    tree
+}
+
+/// Puts one scan root on the stack (or says why it is not scanned).
+fn add_root(
+    cfg: &ScanConfig,
+    opts: WalkOptions,
+    guard: &Guard,
+    root: PathBuf,
+    tree: &mut Tree,
+    stack: &mut Vec<(PathBuf, usize)>,
+) {
+    let meta = match std::fs::symlink_metadata(&root) {
+        Ok(m) => m,
+        Err(e) => {
+            push_error(&mut tree.errors, format!("{}: {e}", root.to_string_lossy()));
+            return;
         }
-        if meta.is_dir() {
-            tree.dirs.push(DirInfo {
-                path: root.clone(),
-                parent: None,
-                files: 0,
-                skipped_dirs: 0,
-                modified: sys::unix_secs(meta.modified()),
-                created: sys::unix_secs(meta.created()),
-            });
-            stack.push((root, tree.dirs.len() - 1));
-        } else {
-            let entry = FileEntry {
-                path: root,
-                size: meta.len(),
-                modified: sys::unix_secs(meta.modified()),
-                created: sys::unix_secs(meta.created()),
-                is_dir: false,
-            };
-            if passes(cfg, opts, &entry) {
-                tree.bytes += entry.size;
-                tree.files.push(entry);
-            }
+    };
+    // A drive root reports odd attributes; only a real link is refused.
+    if root.parent().is_some() && meta.file_attributes() & sys::FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        push_error(
+            &mut tree.errors,
+            format!(
+                "{}: this is a link to another place and is not followed.",
+                root.to_string_lossy()
+            ),
+        );
+        return;
+    }
+    if cfg.skip_system && guard.is_protected(&root) {
+        push_error(
+            &mut tree.errors,
+            format!(
+                "{}: protected system location, skipped.",
+                root.to_string_lossy()
+            ),
+        );
+        return;
+    }
+    if meta.is_dir() {
+        tree.dirs.push(DirInfo {
+            path: root.clone(),
+            parent: None,
+            files: 0,
+            skipped_dirs: 0,
+            modified: sys::unix_secs(meta.modified()),
+            created: sys::unix_secs(meta.created()),
+        });
+        stack.push((root, tree.dirs.len() - 1));
+    } else {
+        let entry = FileEntry {
+            path: root,
+            size: meta.len(),
+            modified: sys::unix_secs(meta.modified()),
+            created: sys::unix_secs(meta.created()),
+            is_dir: false,
+        };
+        if passes(cfg, opts, &entry) {
+            tree.bytes += entry.size;
+            tree.files.push(entry);
         }
     }
+}
 
+/// Lists everything below the folders on the stack.
+fn walk_stack(
+    cfg: &ScanConfig,
+    opts: WalkOptions,
+    guard: &Guard,
+    progress: &Progress,
+    tree: &mut Tree,
+    stack: &mut Vec<(PathBuf, usize)>,
+) {
     while let Some((dir, index)) = stack.pop() {
         if progress.cancelled() {
             break;
@@ -271,13 +315,21 @@ pub fn walk_with(cfg: &ScanConfig, opts: WalkOptions, guard: &Guard, progress: &
             }
         }
     }
-    tree
+}
+
+/// The dates of the filter are days of the calendar on the wall, as the list
+/// shows them; file times count from midnight in Greenwich.
+fn date_passes(cfg: &ScanConfig, file: &FileEntry) -> bool {
+    if cfg.modified_after.is_none() && cfg.modified_before.is_none() {
+        return true;
+    }
+    cfg.date_passes(file.modified + sys::local_offset_secs())
 }
 
 fn passes(cfg: &ScanConfig, opts: WalkOptions, file: &FileEntry) -> bool {
     (!opts.size_filter || cfg.size_passes(file.size))
         && (!opts.extension_filter || cfg.extension_passes(&file.path))
-        && (!opts.date_filter || cfg.date_passes(file))
+        && (!opts.date_filter || date_passes(cfg, file))
 }
 
 /// Does the folder (walked earlier) still contain nothing but empty folders?
@@ -393,6 +445,66 @@ mod tests {
         assert_eq!(names(&tree), ["a.txt", "r.txt"]);
         fs::remove_dir_all(&dir).unwrap();
         fs::remove_dir_all(&other).unwrap();
+    }
+
+    #[test]
+    fn a_chosen_folder_inside_another_is_never_forgotten() {
+        let dir = temp("roots-flat");
+        for (sub, file) in [("in\\deep", "b.txt"), ("hid\\mine", "c.txt")] {
+            fs::create_dir_all(dir.join(sub)).unwrap();
+            fs::write(dir.join(sub).join(file), b"1").unwrap();
+        }
+        fs::write(dir.join("a.txt"), b"1").unwrap();
+        sys::set_attributes(&dir.join("hid"), sys::FILE_ATTRIBUTE_HIDDEN);
+        let walk = |cfg: &ScanConfig| {
+            let mut n = names(&walk_with(
+                cfg,
+                WalkOptions::ALL,
+                &Guard::none(),
+                &Progress::new(),
+            ));
+            n.sort();
+            n
+        };
+        // Without subfolders, each chosen folder counts for itself.
+        let mut cfg = ScanConfig::for_paths(&[&dir]);
+        cfg.reference = vec![dir.join("in\\deep")];
+        cfg.recursive = false;
+        assert_eq!(walk(&cfg), ["a.txt", "b.txt"]);
+        // With subfolders it is still listed once.
+        cfg.recursive = true;
+        assert_eq!(walk(&cfg), ["a.txt", "b.txt"]);
+        // The way there may be hidden; the folder was asked for by name.
+        cfg.include.push(dir.join("hid\\mine"));
+        assert_eq!(walk(&cfg), ["a.txt", "b.txt", "c.txt"]);
+        // Skipping it wins.
+        cfg.exclude = vec![dir.join("hid")];
+        assert_eq!(walk(&cfg), ["a.txt", "b.txt"]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn date_filters_mean_local_days() {
+        let dir = temp("dates");
+        let day = crate::util::parse_date("2025-03-31").unwrap();
+        let midnight = day - sys::local_offset_secs();
+        for (name, at) in [
+            ("before.txt", midnight - 60),
+            ("first.txt", midnight + 60),
+            ("last.txt", midnight + 86_400 - 60),
+            ("after.txt", midnight + 86_400 + 60),
+        ] {
+            let f = fs::File::create(dir.join(name)).unwrap();
+            f.set_len(1).unwrap();
+            f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(at as u64))
+                .unwrap();
+        }
+        let mut cfg = ScanConfig::for_paths(&[&dir]);
+        cfg.modified_after = Some(day);
+        cfg.modified_before = Some(day + 86_400);
+        let tree = walk_with(&cfg, WalkOptions::ALL, &Guard::none(), &Progress::new());
+        assert_eq!(names(&tree), ["first.txt", "last.txt"]);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

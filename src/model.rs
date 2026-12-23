@@ -565,7 +565,9 @@ impl ScanConfig {
 
     /// The size, extension and date filters for one file.
     pub fn file_passes(&self, file: &FileEntry) -> bool {
-        self.size_passes(file.size) && self.extension_passes(&file.path) && self.date_passes(file)
+        self.size_passes(file.size)
+            && self.extension_passes(&file.path)
+            && self.date_passes(file.modified)
     }
 
     pub fn size_passes(&self, size: u64) -> bool {
@@ -581,14 +583,9 @@ impl ScanConfig {
             && !self.skip_extensions.contains(&ext)
     }
 
-    pub fn date_passes(&self, file: &FileEntry) -> bool {
-        self.modified_after
-            .map(|t| file.modified >= t)
-            .unwrap_or(true)
-            && self
-                .modified_before
-                .map(|t| file.modified < t)
-                .unwrap_or(true)
+    pub fn date_passes(&self, modified: i64) -> bool {
+        self.modified_after.map(|t| modified >= t).unwrap_or(true)
+            && self.modified_before.map(|t| modified < t).unwrap_or(true)
     }
 
     /// The number of worker threads to use.

@@ -458,6 +458,16 @@ impl ResultsState {
         self.folders = folders;
     }
 
+    /// How many selected files the search text or the filter keeps out of the
+    /// list (closed groups count as shown: their header tells the number).
+    pub fn hidden_selected(&self, search: &str) -> usize {
+        let needle = search.trim().to_lowercase();
+        (0..self.result.groups.len())
+            .filter(|&g| !group_matches(&self.result, g, &needle, self.show))
+            .map(|g| self.result.groups[g].selected_count())
+            .sum()
+    }
+
     /// The rows currently shown (for tests).
     pub fn rows(&self) -> &[Row] {
         &self.rows
@@ -2418,6 +2428,16 @@ mod tests {
             ),
         ];
         r
+    }
+
+    #[test]
+    fn selected_files_outside_the_list_are_counted() {
+        let mut state = ResultsState::new(sample());
+        select::select_all_but_first(&mut state.result.groups);
+        assert_eq!(state.hidden_selected(""), 0);
+        assert_eq!(state.hidden_selected(" SMALL "), 3);
+        state.show = Show::Unselected;
+        assert_eq!(state.hidden_selected(""), 4);
     }
 
     #[test]

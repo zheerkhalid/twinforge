@@ -13,6 +13,8 @@
 //! * `wic`: HEIC, AVIF and camera RAW through the Windows codecs; `ignore`: groups marked "not a match"
 //! * `engine`: runs a finder; `export`, `cli`, `selftest`, `demo`
 //! * `ui`: the window
+// `Instant` starts when the PC does: going back further than that ends the app.
+#![warn(clippy::unchecked_time_subtraction)]
 pub mod actions;
 pub mod ai;
 pub mod cache;
@@ -37,6 +39,7 @@ pub mod phash;
 pub mod select;
 pub mod selftest;
 pub mod settings;
+pub mod store;
 pub mod sys;
 pub mod ui;
 pub mod util;

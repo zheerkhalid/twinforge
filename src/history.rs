@@ -1,13 +1,15 @@
 //! The action log: one JSON file per action in `<app dir>\history`, and the
 //! undo for move actions (files are moved back to where they came from).
 
-use crate::actions::{Report, Status};
-use crate::model::{ActionKind, Finder};
+use crate::actions::{self, Report, Status};
+use crate::model::{ActionKind, Finder, Progress};
+use crate::store;
 use crate::sys::{self, Guard};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-/// At most this many per-file lines are stored per action.
+/// At most this many per-file lines are stored per action. Moves are always
+/// all written down: undoing them needs every line.
 const MAX_LINES: usize = 20_000;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -18,6 +20,9 @@ pub struct Line {
     pub note: String,
     /// Where the file went (move actions).
     pub moved_to: Option<PathBuf>,
+    /// The move of this file was undone.
+    #[serde(default)]
+    pub restored: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,7 +48,7 @@ impl Entry {
     pub fn from_report(report: &Report) -> Entry {
         let when = sys::timestamp();
         let id = format!(
-            "{}-{}",
+            "{}-{:03}",
             when.replace([' ', ':'], "-"),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -62,8 +67,9 @@ impl Entry {
             lines: report
                 .outcomes
                 .iter()
-                .take(MAX_LINES)
-                .map(|o| Line {
+                .enumerate()
+                .filter(|(n, o)| *n < MAX_LINES || o.moved_to.is_some())
+                .map(|(_, o)| Line {
                     path: o.path.clone(),
                     size: o.size,
                     note: match &o.status {
@@ -73,6 +79,7 @@ impl Entry {
                         Status::Failed(r) => format!("Failed: {r}"),
                     },
                     moved_to: o.moved_to.clone(),
+                    restored: false,
                 })
                 .collect(),
             undone: false,
@@ -86,7 +93,7 @@ impl Entry {
         }
         self.lines
             .iter()
-            .filter(|l| l.note.is_empty() && l.moved_to.is_some())
+            .filter(|l| l.note.is_empty() && l.moved_to.is_some() && !l.restored)
             .count()
     }
 }
@@ -100,7 +107,7 @@ pub fn save(app_dir: &Path, entry: &Entry) -> Result<(), String> {
     let dir = dir(app_dir);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let json = serde_json::to_string_pretty(entry).map_err(|e| e.to_string())?;
-    std::fs::write(dir.join(format!("{}.json", entry.id)), json)
+    store::write(&dir.join(format!("{}.json", entry.id)), &json)
         .map_err(|e| format!("Could not write the action log: {e}"))
 }
 
@@ -134,12 +141,20 @@ pub struct UndoReport {
     pub restored: usize,
     /// `(path, reason)` for every file that could not be put back.
     pub problems: Vec<(PathBuf, String)>,
+    /// Stopped by the user; the rest can still be undone.
+    pub cancelled: bool,
 }
 
 /// Moves the files of a move action back to where they came from. A file is
 /// only put back when it is still at the destination and nothing has taken
-/// its old place. Marks the entry as undone and saves it.
-pub fn undo_moves(app_dir: &Path, entry: &mut Entry, guard: &Guard) -> Result<UndoReport, String> {
+/// its old place. Files that could not be put back stay undoable, so that
+/// the undo can be tried again; the entry is saved.
+pub fn undo_moves(
+    app_dir: &Path,
+    entry: &mut Entry,
+    guard: &Guard,
+    progress: &Progress,
+) -> Result<UndoReport, String> {
     sys::guard_write()?;
     if entry.action != ActionKind::Move {
         return Err("Only move actions can be undone here. Files sent to the Recycle Bin can be restored from the Recycle Bin.".into());
@@ -148,11 +163,18 @@ pub fn undo_moves(app_dir: &Path, entry: &mut Entry, guard: &Guard) -> Result<Un
         return Err("This action was already undone.".into());
     }
     let mut report = UndoReport::default();
-    for line in &entry.lines {
-        let (Some(to), true) = (&line.moved_to, line.note.is_empty()) else {
+    let open = |l: &&mut Line| l.note.is_empty() && !l.restored;
+    progress.set_stage("Moving back", entry.undoable() as u64, 0);
+    for line in entry.lines.iter_mut().filter(open) {
+        let Some(to) = &line.moved_to else {
             continue;
         };
+        if progress.cancelled() {
+            report.cancelled = true;
+            break;
+        }
         let from = &line.path;
+        progress.set_current(from);
         let problem = if guard.is_protected(from) {
             Some("The original place is a protected system location.".to_string())
         } else if std::fs::symlink_metadata(to).is_err() {
@@ -162,26 +184,20 @@ pub fn undo_moves(app_dir: &Path, entry: &mut Entry, guard: &Guard) -> Result<Un
         } else if std::fs::symlink_metadata(from).is_ok() {
             Some("Something else now has its old name.".to_string())
         } else {
-            let result = from
-                .parent()
-                .map(std::fs::create_dir_all)
-                .unwrap_or(Ok(()))
-                .and_then(|_| match std::fs::rename(to, from) {
-                    Ok(()) => Ok(()),
-                    // Across drives: copy, then remove the moved copy.
-                    Err(_) if to.is_file() => {
-                        std::fs::copy(to, from).and_then(|_| std::fs::remove_file(to))
-                    }
-                    Err(e) => Err(e),
-                });
-            result.err().map(|e| e.to_string())
+            // The same careful move as on the way there: across drives the
+            // moved file is only removed once its copy was checked.
+            actions::move_path(to, from, to.is_dir()).err()
         };
+        progress.add_item();
         match problem {
-            None => report.restored += 1,
+            None => {
+                report.restored += 1;
+                line.restored = true;
+            }
             Some(p) => report.problems.push((from.clone(), p)),
         }
     }
-    entry.undone = true;
+    entry.undone = entry.undoable() == 0;
     save(app_dir, entry)?;
     Ok(report)
 }
@@ -233,13 +249,24 @@ mod tests {
 
         // Something else takes a's old name: that one cannot be put back.
         fs::write(&a, b"newcomer").unwrap();
-        let undo = undo_moves(&app, &mut entry, &Guard::none()).unwrap();
+        let undo = undo_moves(&app, &mut entry, &Guard::none(), &Progress::new()).unwrap();
         assert_eq!(undo.restored, 1);
         assert_eq!(undo.problems.len(), 1);
         assert_eq!(fs::read(&b).unwrap(), b"twin");
         assert_eq!(fs::read(&a).unwrap(), b"newcomer");
+        // It can still be put back once its place is free again.
+        assert!(!entry.undone && entry.undoable() == 1);
+        assert_eq!(load_all(&app), vec![entry.clone()]);
+        fs::remove_file(&a).unwrap();
+        let stopped = Progress::new();
+        stopped.cancel();
+        let undo = undo_moves(&app, &mut entry, &Guard::none(), &stopped).unwrap();
+        assert!(undo.cancelled && undo.restored == 0 && entry.undoable() == 1);
+        let undo = undo_moves(&app, &mut entry, &Guard::none(), &Progress::new()).unwrap();
+        assert_eq!((undo.restored, undo.problems.len()), (1, 0));
+        assert_eq!(fs::read(&a).unwrap(), b"twin");
         assert!(entry.undone && entry.undoable() == 0);
-        assert!(undo_moves(&app, &mut entry, &Guard::none()).is_err());
+        assert!(undo_moves(&app, &mut entry, &Guard::none(), &Progress::new()).is_err());
         assert!(load_all(&app)[0].undone);
 
         assert!(forget(&app, "..\\..\\evil").is_err());
@@ -260,6 +287,31 @@ mod tests {
         let mut entry = Entry::from_report(&report);
         assert_eq!(entry.undoable(), 0);
         let app = std::env::temp_dir().join("twinforge-history-unused");
-        assert!(undo_moves(&app, &mut entry, &Guard::none()).is_err());
+        assert!(undo_moves(&app, &mut entry, &Guard::none(), &Progress::new()).is_err());
+    }
+
+    #[test]
+    fn a_very_long_move_can_be_undone_completely() {
+        let outcomes = (0..MAX_LINES + 5)
+            .map(|n| actions::Outcome {
+                path: PathBuf::from(format!("X:\\a\\{n}")),
+                size: 1,
+                status: Status::Done,
+                moved_to: Some(PathBuf::from(format!("X:\\b\\{n}"))),
+                kept: None,
+            })
+            .collect();
+        let mut report = Report {
+            finder: Finder::Duplicates,
+            action: ActionKind::Move,
+            outcomes,
+            cancelled: false,
+            planned: MAX_LINES + 5,
+        };
+        assert_eq!(Entry::from_report(&report).undoable(), MAX_LINES + 5);
+        for o in &mut report.outcomes {
+            o.moved_to = None;
+        }
+        assert_eq!(Entry::from_report(&report).lines.len(), MAX_LINES);
     }
 }
